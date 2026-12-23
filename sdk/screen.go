@@ -44,10 +44,19 @@ var ErrMissingHeader = errors.New("csv has no header row")
 // screenCSV resolves and summarizes each row received on csvDataChan. It stops
 // early, reporting on errChan, on the first error other than ErrNoMatchFound,
 // and abandons any pending send once ctx is cancelled.
-func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]int, csvDataChan <-chan []string,
+// csvRow is a data row of the CSV together with its 1-based line number in
+// the file, so failures can be located without logging the row's contents
+// (screened-party names, identifiers and addresses are sensitive).
+type csvRow struct {
+	line   int
+	fields []string
+}
+
+func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]int, csvDataChan <-chan csvRow,
 	summaryChan chan<- sayari.EntitySummaryResponse, unresolvedChan chan<- []string, wg *sync.WaitGroup, errChan chan<- error) {
 	defer wg.Done()
-	for row := range csvDataChan {
+	for data := range csvDataChan {
+		row := data.fields
 		// Attempt to resolve each entity
 		entityID, err := resolveEntity(ctx, c, attributeColMap, row)
 		if err != nil {
@@ -67,7 +76,7 @@ func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]
 		// Get risks
 		entitySummary, err := c.Entity.EntitySummary(ctx, entityID)
 		if err != nil {
-			log.Printf("Error fetching entity summary for row %q, entity ID '%v'", row, entityID)
+			log.Printf("Error fetching entity summary for CSV line %d, entity ID '%v'", data.line, entityID)
 			sendErr(ctx, errChan, err)
 			return
 		}
@@ -120,7 +129,7 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	// time the workers finish, and "done" cannot overtake a pending result.
 	// concurrency reduced from 3 -> 1 to cope with rate limiting
 	numWorkers := 1
-	csvDataChan := make(chan []string)
+	csvDataChan := make(chan csvRow)
 	summaryChan := make(chan sayari.EntitySummaryResponse)
 	unresolvedChan := make(chan []string)
 	errChan := make(chan error)
@@ -135,9 +144,10 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	// send data rows to workers
 	go func() {
 		defer close(csvDataChan)
-		for _, row := range rows[1:] {
+		for i, row := range rows[1:] {
 			select {
-			case csvDataChan <- row:
+			// rows[0] is the header on line 1, so rows[1:][i] is on line i+2
+			case csvDataChan <- csvRow{line: i + 2, fields: row}:
 			case <-ctx.Done():
 				return
 			}
@@ -228,7 +238,7 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 			// accept a strong identifier type, falling back to a weak one
 			if _, err := sayari.NewIdentifierTypeFromString(providedIdentifier); err != nil {
 				if _, err := sayari.NewWeakIdentifierTypeFromString(providedIdentifier); err != nil {
-					log.Printf("Failed to resolve entity. '%v' is not a valid strong or weak identifier type.", row[colNum])
+					log.Printf("Failed to resolve entity: identifier column %d is not a valid strong or weak identifier type.", colNum)
 					return "", fmt.Errorf("'%v' is not a valid strong or weak identifier type", row[colNum])
 				}
 			}
