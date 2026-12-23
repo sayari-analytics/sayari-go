@@ -80,6 +80,10 @@ func (e *ReplayRefusedError) Error() string {
 	return fmt.Sprintf("not retrying %s %s: the previous attempt returned %d and may already have been applied", e.Method, e.Path, e.PreviousStatus)
 }
 
+func (e *ReplayRefusedError) Unwrap() error {
+	return core.NewAPIError(e.PreviousStatus, nil)
+}
+
 var readOnlyPOSTPaths = []string{
 	"/oauth/token",
 	"/v1/resolution",

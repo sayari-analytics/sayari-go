@@ -421,6 +421,9 @@ func TestConnection_AmbiguousWriteFailureIsNotReplayed(t *testing.T) {
 	assert.Equal(t, http.MethodPost, refused.Method)
 	assert.Equal(t, "/v1/projects", refused.Path)
 	assert.Equal(t, http.StatusServiceUnavailable, refused.PreviousStatus)
+	var apiErr *core.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 	assert.Equal(t, int32(1), atomic.LoadInt32(calls), "a write the server may have applied must not be sent again")
 }
 

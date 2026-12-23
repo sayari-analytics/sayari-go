@@ -438,10 +438,7 @@ func TestScreenCSVEntities_LogsAndErrorsCarryNoCellValues(t *testing.T) {
 			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
 		})
 		mux.HandleFunc("/v1/resolution", func(w http.ResponseWriter, _ *http.Request) {
-			hijacker, ok := w.(http.Hijacker)
-			require.True(t, ok)
-			netConn, _, err := hijacker.Hijack()
-			if err == nil {
+			if netConn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 				_ = netConn.Close()
 			}
 		})
