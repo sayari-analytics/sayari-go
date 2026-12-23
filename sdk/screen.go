@@ -58,7 +58,7 @@ func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]
 	for data := range csvDataChan {
 		row := data.fields
 		// Attempt to resolve each entity
-		entityID, err := resolveEntity(ctx, c, attributeColMap, row)
+		entityID, err := resolveEntity(ctx, c, attributeColMap, data)
 		if err != nil {
 			// stop if we have an error more serious than being unable to resolve
 			if !errors.Is(err, ErrNoMatchFound) {
@@ -218,8 +218,25 @@ func mapCSV(row []string, attributeColMap map[string][]int) error {
 	return nil
 }
 
-func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[string][]int, row []string) (string, error) {
+// InvalidCellError reports a CSV cell whose value is not valid for its column.
+// It locates the cell by line and column only: the value itself is omitted
+// because rows hold screened-party data that must not end up in logs.
+type InvalidCellError struct {
+	Line   int    // 1-based line in the CSV file
+	Column int    // 1-based column in the CSV file
+	Field  string // resolution field of the column, e.g. "country"
+}
+
+func (e *InvalidCellError) Error() string {
+	return fmt.Sprintf("CSV line %d, column %d (%s): value is not a valid %s", e.Line, e.Column, e.Field, e.Field)
+}
+
+func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[string][]int, data csvRow) (string, error) {
+	row := data.fields
 	var entityInfo sayari.Resolution
+	invalid := func(colNum int, field string) error {
+		return &InvalidCellError{Line: data.line, Column: colNum + 1, Field: field}
+	}
 
 	if colNums, ok := attributeColMap[name]; ok {
 		for _, colNum := range colNums {
@@ -238,8 +255,7 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 			// accept a strong identifier type, falling back to a weak one
 			if _, err := sayari.NewIdentifierTypeFromString(providedIdentifier); err != nil {
 				if _, err := sayari.NewWeakIdentifierTypeFromString(providedIdentifier); err != nil {
-					log.Printf("Failed to resolve entity: identifier column %d is not a valid strong or weak identifier type.", colNum)
-					return "", fmt.Errorf("'%v' is not a valid strong or weak identifier type", row[colNum])
+					return "", invalid(colNum, identifier)
 				}
 			}
 			identifiers.Add(identifier, providedIdentifier)
@@ -248,11 +264,11 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 
 	if colNums, ok := attributeColMap[country]; ok {
 		for _, colNum := range colNums {
-			country, err := sayari.NewCountryFromString(row[colNum])
+			parsedCountry, err := sayari.NewCountryFromString(row[colNum])
 			if err != nil {
-				return "", err
+				return "", invalid(colNum, country)
 			}
-			entityInfo.Country = append(entityInfo.Country, &country)
+			entityInfo.Country = append(entityInfo.Country, &parsedCountry)
 		}
 	}
 
@@ -276,11 +292,11 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 
 	if colNums, ok := attributeColMap[entityType]; ok {
 		for _, colNum := range colNums {
-			entityType, err := sayari.NewEntitiesFromString(row[colNum])
+			parsedType, err := sayari.NewEntitiesFromString(row[colNum])
 			if err != nil {
-				return "", err
+				return "", invalid(colNum, entityType)
 			}
-			entityInfo.Type = append(entityInfo.Type, &entityType)
+			entityInfo.Type = append(entityInfo.Type, &parsedType)
 		}
 	}
 
