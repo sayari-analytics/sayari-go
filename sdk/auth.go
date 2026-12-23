@@ -31,33 +31,40 @@ type Connection struct {
 	secret  string
 	baseURL string
 
-	auth *authorizer
+	tokens *tokenStore
 	// after is time.After in production; tests replace it to drive token refreshes.
 	after func(time.Duration) <-chan time.Time
 }
 
-// authorizer swaps the bearer token in place so a refresh never rebuilds the generated clients or loses their base URL and headers.
-type authorizer struct {
-	base  core.HTTPClient
+// tokenStore lets a refresh swap the bearer token in place, so the generated clients keep their base URL and headers.
+type tokenStore struct {
 	mu    sync.RWMutex
 	token string
 }
 
-func (a *authorizer) setToken(token string) {
-	a.mu.Lock()
-	a.token = token
-	a.mu.Unlock()
+func (s *tokenStore) set(token string) {
+	s.mu.Lock()
+	s.token = token
+	s.mu.Unlock()
 }
 
-func (a *authorizer) currentToken() string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.token
+func (s *tokenStore) current() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.token
+}
+
+type authorizer struct {
+	base   core.HTTPClient
+	tokens *tokenStore
 }
 
 func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Authorization") != "" {
+		return a.base.Do(req)
+	}
 	authed := req.Clone(req.Context())
-	authed.Header.Set("Authorization", a.currentToken())
+	authed.Header.Set("Authorization", a.tokens.current())
 	return a.base.Do(authed)
 }
 
@@ -79,6 +86,15 @@ func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
 	return r.base.Do(replay)
 }
 
+func authorizedTransport(base core.HTTPClient, tokens *tokenStore) core.HTTPClient {
+	return &replayingClient{base: &authorizer{base: base, tokens: tokens}}
+}
+
+// WithHTTPClient sends one request through client with the connection's current token; option.WithHTTPClient bypasses the token.
+func (c *Connection) WithHTTPClient(client core.HTTPClient) option.RequestOption {
+	return option.WithHTTPClient(authorizedTransport(client, c.tokens))
+}
+
 // Connect generates a connection to the production Sayari API
 func Connect(id, secret string) (*Connection, error) {
 	return ConnectTo(id, secret, sayari.Environments.Production)
@@ -96,7 +112,7 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 		return nil, err
 	}
 
-	authz := &authorizer{base: &replayingClient{base: http.DefaultClient}, token: tokenResponse.AccessToken}
+	tokens := &tokenStore{token: tokenResponse.AccessToken}
 	connection := &Connection{
 		Client: client.NewClient(
 			option.WithHTTPHeader(map[string][]string{
@@ -104,12 +120,12 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 				"X-Fern-SDK-Version": {"0.0.1"},
 			}),
 			option.WithBaseURL(baseURL),
-			option.WithHTTPClient(authz),
+			option.WithHTTPClient(authorizedTransport(http.DefaultClient, tokens)),
 		),
 		id:      id,
 		secret:  secret,
 		baseURL: baseURL,
-		auth:    authz,
+		tokens:  tokens,
 		after:   after,
 	}
 
@@ -163,7 +179,7 @@ func (c *Connection) maintainToken(expiresIn int) {
 			continue
 		}
 
-		c.auth.setToken(tokenResponse.AccessToken)
+		c.tokens.set(tokenResponse.AccessToken)
 		wait = refreshDelay(tokenResponse.ExpiresIn)
 	}
 }

@@ -16,6 +16,7 @@ import (
 
 	sayari "github.com/sayari-analytics/sayari-go/generated/go"
 	"github.com/sayari-analytics/sayari-go/generated/go/core"
+	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
 const summaryBody = `{"id":"ent-1","label":"Acme Corp","degree":3,"closed":false,"entity_url":"/v1/entity/ent-1","pep":false,"psa_count":0,"sanctioned":false,"type":"company","identifiers":[],"countries":[],"addresses":[],"relationship_count":{},"risk":{}}`
@@ -152,7 +153,7 @@ func TestMaintainToken_RefreshesTokenKeepingBaseURLAndHeaders(t *testing.T) {
 	timer.fire <- time.Now()
 	// The loop asks for its next wait only after storing the new token.
 	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
-	assert.Equal(t, "token-2", conn.auth.currentToken())
+	assert.Equal(t, "token-2", conn.tokens.current())
 
 	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1")
 	require.NoError(t, err)
@@ -180,11 +181,11 @@ func TestMaintainToken_FailedRefreshKeepsTokenAndRetries(t *testing.T) {
 
 	timer.fire <- time.Now()
 	assert.Equal(t, refreshRetryDelay, timer.nextWait(t), "a failed refresh is retried after refreshRetryDelay")
-	assert.Equal(t, "token-1", conn.auth.currentToken(), "a failed refresh must keep the current token")
+	assert.Equal(t, "token-1", conn.tokens.current(), "a failed refresh must keep the current token")
 
 	timer.fire <- time.Now()
 	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
-	assert.Equal(t, "token-3", conn.auth.currentToken())
+	assert.Equal(t, "token-3", conn.tokens.current())
 	assert.Len(t, api.recorded("/oauth/token"), 3)
 }
 
@@ -207,7 +208,7 @@ func TestRefreshDelay(t *testing.T) {
 	}
 }
 
-func TestAuthorizer_OverridesAuthorizationWithoutMutatingRequest(t *testing.T) {
+func TestAuthorizer_SetsCurrentTokenWithoutMutatingRequest(t *testing.T) {
 	seen := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.Header.Get("Authorization")
@@ -215,20 +216,70 @@ func TestAuthorizer_OverridesAuthorizationWithoutMutatingRequest(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	authz := &authorizer{base: http.DefaultClient, token: "current"}
+	tokens := &tokenStore{}
+	tokens.set("current")
+	authz := &authorizer{base: http.DefaultClient, tokens: tokens}
 	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
 	require.NoError(t, err)
-	req.Header.Set("Authorization", "stale")
 
 	resp, err := authz.Do(req)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 
 	assert.Equal(t, "current", <-seen)
-	assert.Equal(t, "stale", req.Header.Get("Authorization"), "the caller's request must not be mutated")
+	assert.Empty(t, req.Header.Get("Authorization"), "the caller's request must not be mutated")
 
-	authz.setToken("rotated")
-	assert.Equal(t, "rotated", authz.currentToken())
+	tokens.set("rotated")
+	assert.Equal(t, "rotated", tokens.current())
+}
+
+func TestConnection_ExplicitAuthorizationHeaderWins(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400))
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
+	conn, _ := connectFake(t, api)
+
+	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1",
+		option.WithHTTPHeader(http.Header{"Authorization": {"other-identity"}}))
+	require.NoError(t, err)
+	_, err = conn.Entity.EntitySummary(context.Background(), "ent-1")
+	require.NoError(t, err)
+
+	reqs := api.recorded("/v1/entity_summary/")
+	require.Len(t, reqs, 2)
+	assert.Equal(t, "other-identity", reqs[0].Header.Get("Authorization"))
+	assert.Equal(t, "token-1", reqs[1].Header.Get("Authorization"))
+}
+
+type countingClient struct {
+	calls int32
+}
+
+func (c *countingClient) Do(req *http.Request) (*http.Response, error) {
+	atomic.AddInt32(&c.calls, 1)
+	return http.DefaultClient.Do(req)
+}
+
+func TestConnection_WithHTTPClientKeepsLiveToken(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400), tokenReply("token-2", 86400))
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
+	conn, timer := connectFake(t, api)
+	custom := &countingClient{}
+
+	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1", conn.WithHTTPClient(custom))
+	require.NoError(t, err)
+
+	timer.nextWait(t)
+	timer.fire <- time.Now()
+	timer.nextWait(t)
+
+	_, err = conn.Entity.EntitySummary(context.Background(), "ent-1", conn.WithHTTPClient(custom))
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(2), atomic.LoadInt32(&custom.calls), "the caller's transport must send the request")
+	reqs := api.recorded("/v1/entity_summary/")
+	require.Len(t, reqs, 2)
+	assert.Equal(t, "token-1", reqs[0].Header.Get("Authorization"))
+	assert.Equal(t, "token-2", reqs[1].Header.Get("Authorization"))
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -254,7 +305,7 @@ func TestConnect_TargetsProduction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, sayari.Environments.Production, conn.baseURL)
 	assert.Equal(t, []string{"https://api.sayari.com/oauth/token"}, requestedURLs)
-	assert.Equal(t, "prod-token", conn.auth.currentToken())
+	assert.Equal(t, "prod-token", conn.tokens.current())
 }
 
 func TestConnection_RetriedPOSTResendsTheFullBody(t *testing.T) {
