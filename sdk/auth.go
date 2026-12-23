@@ -40,16 +40,32 @@ type Connection struct {
 }
 
 type tokenStore struct {
-	initial string
+	mu     sync.RWMutex
+	token  string
+	issued map[string]struct{}
+}
 
-	mu    sync.RWMutex
-	token string
+func newTokenStore(token string) *tokenStore {
+	s := &tokenStore{}
+	s.set(token)
+	return s
 }
 
 func (s *tokenStore) set(token string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.issued == nil {
+		s.issued = make(map[string]struct{})
+	}
 	s.token = token
-	s.mu.Unlock()
+	s.issued[token] = struct{}{}
+}
+
+func (s *tokenStore) wasIssued(token string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.issued[token]
+	return ok
 }
 
 func (s *tokenStore) current() string {
@@ -64,8 +80,8 @@ type authorizer struct {
 }
 
 func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
-	// The connect-time token sits in the client headers for bare option.WithHTTPClient requests, so only a different value is explicit.
-	if header := req.Header.Get("Authorization"); header != "" && header != a.tokens.initial {
+	// Client headers carry an issued token for bare option.WithHTTPClient requests, so only a value this connection never issued is explicit.
+	if header := req.Header.Get("Authorization"); header != "" && !a.tokens.wasIssued(header) {
 		return a.base.Do(req)
 	}
 	authed := req.Clone(req.Context())
@@ -152,7 +168,7 @@ func authorizedTransport(base core.HTTPClient, tokens *tokenStore) core.HTTPClie
 	return &replayingClient{base: &authorizer{base: base, tokens: tokens}}
 }
 
-// WithHTTPClient sends one request through client with the connection's current token; a bare option.WithHTTPClient sends the connect-time token.
+// WithHTTPClient sends one request through client with the connection's current token; a bare option.WithHTTPClient sends the token current when the client was last rebuilt.
 func (c *Connection) WithHTTPClient(client core.HTTPClient) option.RequestOption {
 	return option.WithHTTPClient(authorizedTransport(client, c.tokens))
 }
@@ -174,17 +190,9 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 		return nil, err
 	}
 
-	tokens := &tokenStore{initial: tokenResponse.AccessToken, token: tokenResponse.AccessToken}
+	tokens := newTokenStore(tokenResponse.AccessToken)
 	connection := &Connection{
-		Client: client.NewClient(
-			option.WithHTTPHeader(map[string][]string{
-				"Authorization":      {tokenResponse.AccessToken},
-				"X-Fern-Language":    {"Go"},
-				"X-Fern-SDK-Version": {"0.0.1"},
-			}),
-			option.WithBaseURL(baseURL),
-			option.WithHTTPClient(authorizedTransport(http.DefaultClient, tokens)),
-		),
+		Client:       newAPIClient(baseURL, tokenResponse.AccessToken, tokens),
 		id:           id,
 		secret:       secret,
 		baseURL:      baseURL,
@@ -197,6 +205,18 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 	go connection.maintainToken(tokenResponse.ExpiresIn)
 
 	return connection, nil
+}
+
+func newAPIClient(baseURL, token string, tokens *tokenStore) *client.Client {
+	return client.NewClient(
+		option.WithHTTPHeader(map[string][]string{
+			"Authorization":      {token},
+			"X-Fern-Language":    {"Go"},
+			"X-Fern-SDK-Version": {"0.0.1"},
+		}),
+		option.WithBaseURL(baseURL),
+		option.WithHTTPClient(authorizedTransport(http.DefaultClient, tokens)),
+	)
 }
 
 func getToken(id, secret, baseURL string, timeout time.Duration) (*sayari.AuthResponse, error) {
@@ -244,6 +264,8 @@ func (c *Connection) maintainToken(expiresIn int) {
 		}
 
 		c.tokens.set(tokenResponse.AccessToken)
+		// Swapping the client, as before the token transport, lets bare option.WithHTTPClient requests follow the refresh; it is not synchronized with callers.
+		c.Client = newAPIClient(c.baseURL, tokenResponse.AccessToken, c.tokens)
 		wait = refreshDelay(tokenResponse.ExpiresIn)
 	}
 }
