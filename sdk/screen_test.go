@@ -134,7 +134,7 @@ func TestResolveEntity_IdentifierTypes(t *testing.T) {
 
 	t.Run("strong identifier type", func(t *testing.T) {
 		before := len(api.recorded("/v1/resolution"))
-		id, err := resolveEntity(context.Background(), conn, colMap, []string{"usa_ak_entity_no"})
+		id, err := resolveEntity(context.Background(), conn, colMap, csvRow{line: 2, fields: []string{"usa_ak_entity_no"}})
 		require.NoError(t, err)
 		assert.Equal(t, "ent-1", id)
 		reqs := api.recorded("/v1/resolution")
@@ -144,7 +144,7 @@ func TestResolveEntity_IdentifierTypes(t *testing.T) {
 
 	t.Run("weak identifier type", func(t *testing.T) {
 		before := len(api.recorded("/v1/resolution"))
-		_, err := resolveEntity(context.Background(), conn, colMap, []string{"ARG_IGJ_NUMBER"})
+		_, err := resolveEntity(context.Background(), conn, colMap, csvRow{line: 3, fields: []string{"ARG_IGJ_NUMBER"}})
 		require.NoError(t, err)
 		reqs := api.recorded("/v1/resolution")
 		require.Len(t, reqs, before+1)
@@ -153,9 +153,11 @@ func TestResolveEntity_IdentifierTypes(t *testing.T) {
 
 	t.Run("unknown identifier type is rejected before calling the API", func(t *testing.T) {
 		before := len(api.recorded("/v1/resolution"))
-		_, err := resolveEntity(context.Background(), conn, colMap, []string{"not_an_identifier"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "'not_an_identifier' is not a valid strong or weak identifier type")
+		_, err := resolveEntity(context.Background(), conn, colMap, csvRow{line: 4, fields: []string{"not_an_identifier"}})
+		var cellErr *InvalidCellError
+		require.ErrorAs(t, err, &cellErr)
+		assert.Equal(t, InvalidCellError{Line: 4, Column: 1, Field: identifier}, *cellErr)
+		assert.NotContains(t, err.Error(), "not_an_identifier")
 		assert.Len(t, api.recorded("/v1/resolution"), before)
 	})
 }
@@ -199,14 +201,14 @@ func TestScreenCSVEntities_InputErrors(t *testing.T) {
 			name: "invalid country",
 			csv:  strPtr("Name,Country\nAcme,Atlantis\n"),
 			wantErr: func(t *testing.T, err error) {
-				assert.EqualError(t, err, "Atlantis is not a valid api.Country")
+				assert.EqualError(t, err, "CSV line 2, column 2 (country): value is not a valid country")
 			},
 		},
 		{
 			name: "invalid entity type",
 			csv:  strPtr("Name,Type\nAcme,spaceship\n"),
 			wantErr: func(t *testing.T, err error) {
-				assert.EqualError(t, err, "spaceship is not a valid api.Entities")
+				assert.EqualError(t, err, "CSV line 2, column 2 (type): value is not a valid type")
 			},
 		},
 	}
@@ -349,10 +351,19 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-func TestScreenCSVEntities_LogsNoRowContents(t *testing.T) {
-	// Screened-party data is sensitive: failures are logged by CSV line or
-	// column index only, never by cell value.
-	sensitive := []string{"Jane Q Sensitive", "42 Private Lane", "jane@secret.example", "1961-07-04", "bogus_identifier"}
+func TestScreenCSVEntities_LogsAndErrorsCarryNoCellValues(t *testing.T) {
+	// Screened-party data is sensitive: failures are located by CSV line,
+	// column index or entity ID, never by cell value, in logs and in returned
+	// errors (which callers commonly log).
+	sensitive := []string{"Jane Q Sensitive", "42 Private Lane", "jane@secret.example", "1961-07-04", "P1234567", "Atlantis", "spaceship"}
+	assertClean := func(t *testing.T, texts ...string) {
+		t.Helper()
+		for _, text := range texts {
+			for _, v := range sensitive {
+				assert.NotContains(t, text, v)
+			}
+		}
+	}
 
 	t.Run("entity summary failure", func(t *testing.T) {
 		api := newFakeAPI(t, tokenReply("tok", 86400))
@@ -369,23 +380,29 @@ func TestScreenCSVEntities_LogsNoRowContents(t *testing.T) {
 		out := logs.String()
 		assert.Contains(t, out, "CSV line 2")
 		assert.Contains(t, out, "ent-7")
-		for _, v := range sensitive {
-			assert.NotContains(t, out, v)
-		}
+		assertClean(t, out, err.Error())
 	})
 
-	t.Run("invalid identifier type", func(t *testing.T) {
-		api := newFakeAPI(t, tokenReply("tok", 86400))
-		conn, _ := connectFake(t, api)
-		logs := captureLog(t)
+	invalidCells := []struct {
+		name, csv string
+		want      InvalidCellError
+	}{
+		{"identifier value instead of a type", "Name,Identifier\nJane Q Sensitive,P1234567\n", InvalidCellError{Line: 2, Column: 2, Field: identifier}},
+		{"country", "Address,Country\n42 Private Lane,Atlantis\n", InvalidCellError{Line: 2, Column: 2, Field: country}},
+		{"entity type", "Contact,Type\njane@secret.example,spaceship\n", InvalidCellError{Line: 2, Column: 2, Field: entityType}},
+	}
+	for _, tc := range invalidCells {
+		tc := tc
+		t.Run("invalid "+tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, tokenReply("tok", 86400))
+			conn, _ := connectFake(t, api)
+			logs := captureLog(t)
 
-		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t,
-			"Name,Identifier\n"+sensitive[0]+","+sensitive[4]+"\n"))
-		require.Error(t, err)
-		out := logs.String()
-		assert.Contains(t, out, "identifier column 1")
-		for _, v := range sensitive {
-			assert.NotContains(t, out, v)
-		}
-	})
+			_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, tc.csv))
+			var cellErr *InvalidCellError
+			require.ErrorAs(t, err, &cellErr)
+			assert.Equal(t, tc.want, *cellErr)
+			assertClean(t, logs.String(), err.Error())
+		})
+	}
 }
