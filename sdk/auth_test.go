@@ -143,6 +143,48 @@ func TestConnectTo_UnreachableServer(t *testing.T) {
 	assert.False(t, errors.As(err, &apiErr), "a transport failure must not look like an API response: %v", err)
 }
 
+func stallingTokenServer(t *testing.T, answered int32) *httptest.Server {
+	t.Helper()
+	var calls int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) <= answered {
+			_, _ = w.Write([]byte(`{"access_token":"token-1","expires_in":86400,"token_type":"Bearer"}`))
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	return srv
+}
+
+func TestConnectTo_StalledTokenRequestTimesOut(t *testing.T) {
+	srv := stallingTokenServer(t, 0)
+
+	start := time.Now()
+	conn, err := connect("id", "secret", srv.URL, time.After, 50*time.Millisecond)
+	require.Error(t, err)
+	assert.Nil(t, conn)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+func TestMaintainToken_StalledRefreshIsRetried(t *testing.T) {
+	srv := stallingTokenServer(t, 1)
+	timer := newFakeTimer()
+	conn, err := connect("id", "secret", srv.URL, timer.after, 50*time.Millisecond)
+	require.NoError(t, err)
+
+	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
+	timer.fire <- time.Now()
+	assert.Equal(t, refreshRetryDelay, timer.nextWait(t), "a stalled refresh must give up and schedule a retry")
+	assert.Equal(t, "token-1", conn.tokens.current())
+}
+
 func TestMaintainToken_RefreshesTokenKeepingBaseURLAndHeaders(t *testing.T) {
 	api := newFakeAPI(t, tokenReply("token-1", 7200), tokenReply("token-2", 86400))
 	api.summary = func(_ string) reply { return okJSON(summaryBody) }

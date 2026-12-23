@@ -135,7 +135,7 @@ func (f *fakeTimer) nextWait(t *testing.T) time.Duration {
 func connectFake(t *testing.T, f *fakeAPI) (*Connection, *fakeTimer) {
 	t.Helper()
 	timer := newFakeTimer()
-	conn, err := connect("test-id", "test-secret", f.URL(), timer.after)
+	conn, err := connect("test-id", "test-secret", f.URL(), timer.after, tokenRequestTimeout)
 	if err != nil {
 		t.Fatalf("connect to fake API: %v", err)
 	}

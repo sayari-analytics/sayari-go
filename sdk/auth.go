@@ -19,8 +19,9 @@ import (
 const (
 	refreshLeadTime = time.Hour
 	// minRefreshDelay stops a server returning a very short expiry from causing a tight refresh loop.
-	minRefreshDelay   = 10 * time.Second
-	refreshRetryDelay = time.Minute
+	minRefreshDelay     = 10 * time.Second
+	refreshRetryDelay   = time.Minute
+	tokenRequestTimeout = 30 * time.Second
 )
 
 var ErrEmptyAccessToken = errors.New("auth endpoint returned an empty access token")
@@ -31,7 +32,8 @@ type Connection struct {
 	secret  string
 	baseURL string
 
-	tokens *tokenStore
+	tokens       *tokenStore
+	tokenTimeout time.Duration
 	// after is time.After in production; tests replace it to drive token refreshes.
 	after func(time.Duration) <-chan time.Time
 }
@@ -102,12 +104,12 @@ func Connect(id, secret string) (*Connection, error) {
 
 // ConnectTo generates a connection to the specified instance of the Sayari API
 func ConnectTo(id, secret, baseURL string) (*Connection, error) {
-	return connect(id, secret, baseURL, time.After)
+	return connect(id, secret, baseURL, time.After, tokenRequestTimeout)
 }
 
-func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.Time) (*Connection, error) {
+func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.Time, tokenTimeout time.Duration) (*Connection, error) {
 	// Connect to auth endpoint and get a token
-	tokenResponse, err := getToken(id, secret, baseURL)
+	tokenResponse, err := getToken(id, secret, baseURL, tokenTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -122,11 +124,12 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 			option.WithBaseURL(baseURL),
 			option.WithHTTPClient(authorizedTransport(http.DefaultClient, tokens)),
 		),
-		id:      id,
-		secret:  secret,
-		baseURL: baseURL,
-		tokens:  tokens,
-		after:   after,
+		id:           id,
+		secret:       secret,
+		baseURL:      baseURL,
+		tokens:       tokens,
+		tokenTimeout: tokenTimeout,
+		after:        after,
 	}
 
 	// Maintain the token
@@ -135,12 +138,14 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 	return connection, nil
 }
 
-func getToken(id, secret, baseURL string) (*sayari.AuthResponse, error) {
+func getToken(id, secret, baseURL string, timeout time.Duration) (*sayari.AuthResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	authClient := auth.NewClient(
 		option.WithBaseURL(baseURL),
 		option.WithHTTPClient(&replayingClient{base: http.DefaultClient}),
 	)
-	tokenResponse, err := authClient.GetToken(context.Background(), &sayari.GetToken{
+	tokenResponse, err := authClient.GetToken(ctx, &sayari.GetToken{
 		ClientId:     id,
 		ClientSecret: secret,
 	})
@@ -172,7 +177,7 @@ func (c *Connection) maintainToken(expiresIn int) {
 	for {
 		<-c.after(wait)
 
-		tokenResponse, err := getToken(c.id, c.secret, c.baseURL)
+		tokenResponse, err := getToken(c.id, c.secret, c.baseURL, c.tokenTimeout)
 		if err != nil {
 			log.Printf("Error maintaining token, retrying in %v. Err: %v", refreshRetryDelay, err)
 			wait = refreshRetryDelay
