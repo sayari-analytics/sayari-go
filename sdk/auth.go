@@ -152,7 +152,7 @@ func authorizedTransport(base core.HTTPClient, tokens *tokenStore) core.HTTPClie
 	return &replayingClient{base: &authorizer{base: base, tokens: tokens}}
 }
 
-// WithHTTPClient sends one request through client with the connection's current token; option.WithHTTPClient bypasses the token.
+// WithHTTPClient sends one request through client with the connection's current token; a bare option.WithHTTPClient sends the connect-time token.
 func (c *Connection) WithHTTPClient(client core.HTTPClient) option.RequestOption {
 	return option.WithHTTPClient(authorizedTransport(client, c.tokens))
 }
