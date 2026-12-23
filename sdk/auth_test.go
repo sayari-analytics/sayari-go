@@ -1,0 +1,342 @@
+package sdk
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	sayari "github.com/sayari-analytics/sayari-go/generated/go"
+	"github.com/sayari-analytics/sayari-go/generated/go/core"
+)
+
+const summaryBody = `{"id":"ent-1","label":"Acme Corp","degree":3,"closed":false,"entity_url":"/v1/entity/ent-1","pep":false,"psa_count":0,"sanctioned":false,"type":"company","identifiers":[],"countries":[],"addresses":[],"relationship_count":{},"risk":{}}`
+
+func TestConnectTo_RequestsTokenWithClientCredentials(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400))
+
+	_, err := ConnectTo("my-id", "my-secret", api.URL())
+	require.NoError(t, err)
+
+	reqs := api.recorded("/oauth/token")
+	require.Len(t, reqs, 1)
+	assert.Equal(t, http.MethodPost, reqs[0].Method)
+	assert.Equal(t, map[string]interface{}{
+		"client_id":     "my-id",
+		"client_secret": "my-secret",
+		"audience":      "sayari.com",
+		"grant_type":    "client_credentials",
+	}, reqs[0].Body)
+}
+
+func TestConnectTo_AuthorizesAPICallsAgainstConfiguredBaseURL(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400))
+	api.summary = func(id string) reply { return okJSON(summaryBody) }
+
+	conn, err := ConnectTo("id", "secret", api.URL())
+	require.NoError(t, err)
+	assert.Equal(t, api.URL(), conn.baseURL)
+
+	summary, err := conn.Entity.EntitySummary(context.Background(), "ent-1")
+	require.NoError(t, err)
+	assert.Equal(t, "ent-1", summary.Id)
+	assert.Equal(t, "Acme Corp", summary.Label)
+
+	reqs := api.recorded("/v1/entity_summary/")
+	require.Len(t, reqs, 1)
+	assert.Equal(t, "/v1/entity_summary/ent-1", reqs[0].Path)
+	assert.Equal(t, "token-1", reqs[0].Header.Get("Authorization"))
+	assert.Equal(t, "Go", reqs[0].Header.Get("X-Fern-Language"))
+	assert.Equal(t, "0.0.1", reqs[0].Header.Get("X-Fern-SDK-Version"))
+}
+
+func TestConnectTo_TokenEndpointErrors(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		reply     reply
+		wantCalls int
+		check     func(t *testing.T, err error)
+	}{
+		{
+			name:      "401 is a typed Unauthorized error and is not retried",
+			reply:     reply{status: http.StatusUnauthorized, body: `{"status":401,"message":["bad credentials"],"success":false}`},
+			wantCalls: 1,
+			check: func(t *testing.T, err error) {
+				var unauthorized *sayari.Unauthorized
+				require.ErrorAs(t, err, &unauthorized)
+				assert.Equal(t, http.StatusUnauthorized, unauthorized.StatusCode)
+			},
+		},
+		{
+			name:      "400 is a typed BadRequest error",
+			reply:     reply{status: http.StatusBadRequest, body: `{"status":400,"message":["missing client_id"],"success":false}`},
+			wantCalls: 1,
+			check: func(t *testing.T, err error) {
+				var badRequest *sayari.BadRequest
+				require.ErrorAs(t, err, &badRequest)
+				assert.Equal(t, http.StatusBadRequest, badRequest.StatusCode)
+				body, ok := badRequest.Body.(map[string]interface{})
+				require.True(t, ok, "BadRequest body should decode the JSON payload, got %T", badRequest.Body)
+				assert.Equal(t, []interface{}{"missing client_id"}, body["message"])
+			},
+		},
+		{
+			name:      "500 is retried, then surfaces as InternalServerError",
+			reply:     reply{status: http.StatusInternalServerError, body: `{"status":500,"message":["boom"],"success":false}`},
+			wantCalls: 2, // the generated retrier's default attempt count
+			check: func(t *testing.T, err error) {
+				var internal *sayari.InternalServerError
+				require.ErrorAs(t, err, &internal)
+				assert.Equal(t, http.StatusInternalServerError, internal.StatusCode)
+			},
+		},
+		{
+			name:      "200 without an access token is rejected",
+			reply:     okJSON(`{"access_token":"","expires_in":86400,"token_type":"Bearer"}`),
+			wantCalls: 1,
+			check: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, ErrEmptyAccessToken)
+			},
+		},
+		{
+			name:      "200 with a null body is rejected",
+			reply:     okJSON(`null`),
+			wantCalls: 1,
+			check: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, ErrEmptyAccessToken)
+			},
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := newFakeAPI(t, tc.reply)
+			conn, err := ConnectTo("id", "secret", api.URL())
+			require.Error(t, err)
+			assert.Nil(t, conn)
+			tc.check(t, err)
+			assert.Len(t, api.recorded("/oauth/token"), tc.wantCalls)
+		})
+	}
+}
+
+func TestConnectTo_UnreachableServer(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	baseURL := srv.URL
+	srv.Close()
+
+	conn, err := ConnectTo("id", "secret", baseURL)
+	require.Error(t, err)
+	assert.Nil(t, conn)
+	var apiErr *core.APIError
+	assert.False(t, errors.As(err, &apiErr), "a transport failure must not look like an API response: %v", err)
+}
+
+func TestMaintainToken_RefreshesTokenKeepingBaseURLAndHeaders(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 7200), tokenReply("token-2", 86400))
+	api.summary = func(id string) reply { return okJSON(summaryBody) }
+
+	conn, timer := connectFake(t, api)
+	assert.Equal(t, time.Hour, timer.nextWait(t), "a 2h token is refreshed one hour before expiry")
+
+	timer.fire <- time.Now()
+	// The loop asks for its next wait only after storing the new token.
+	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
+	assert.Equal(t, "token-2", conn.auth.currentToken())
+
+	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1")
+	require.NoError(t, err)
+	reqs := api.recorded("/v1/entity_summary/")
+	require.Len(t, reqs, 1, "after a refresh, calls must still reach the configured base URL")
+	assert.Equal(t, "token-2", reqs[0].Header.Get("Authorization"))
+	assert.Equal(t, "Go", reqs[0].Header.Get("X-Fern-Language"))
+	assert.Equal(t, "0.0.1", reqs[0].Header.Get("X-Fern-SDK-Version"))
+
+	tokenReqs := api.recorded("/oauth/token")
+	require.Len(t, tokenReqs, 2)
+	assert.Equal(t, "test-id", tokenReqs[1].Body["client_id"])
+	assert.Equal(t, "test-secret", tokenReqs[1].Body["client_secret"])
+}
+
+func TestMaintainToken_FailedRefreshKeepsTokenAndRetries(t *testing.T) {
+	api := newFakeAPI(t,
+		tokenReply("token-1", 86400),
+		reply{status: http.StatusUnauthorized, body: `{"status":401,"message":["revoked"],"success":false}`},
+		tokenReply("token-3", 86400),
+	)
+
+	conn, timer := connectFake(t, api)
+	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
+
+	timer.fire <- time.Now()
+	assert.Equal(t, refreshRetryDelay, timer.nextWait(t), "a failed refresh is retried after refreshRetryDelay")
+	assert.Equal(t, "token-1", conn.auth.currentToken(), "a failed refresh must keep the current token")
+
+	timer.fire <- time.Now()
+	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
+	assert.Equal(t, "token-3", conn.auth.currentToken())
+	assert.Len(t, api.recorded("/oauth/token"), 3)
+}
+
+func TestRefreshDelay(t *testing.T) {
+	tests := []struct {
+		expiresIn int
+		want      time.Duration
+	}{
+		{expiresIn: 86400, want: 23 * time.Hour},
+		{expiresIn: 7200, want: time.Hour},
+		{expiresIn: 7199, want: 7199 * time.Second / 2},
+		{expiresIn: 3600, want: 30 * time.Minute},
+		{expiresIn: 30, want: 15 * time.Second},
+		{expiresIn: 10, want: minRefreshDelay},
+		{expiresIn: 0, want: minRefreshDelay},
+		{expiresIn: -5, want: minRefreshDelay},
+	}
+	for _, tc := range tests {
+		assert.Equal(t, tc.want, refreshDelay(tc.expiresIn), "expiresIn=%d", tc.expiresIn)
+	}
+}
+
+func TestAuthorizer_OverridesAuthorizationWithoutMutatingRequest(t *testing.T) {
+	seen := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	authz := &authorizer{base: http.DefaultClient, token: "current"}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "stale")
+
+	resp, err := authz.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, "current", <-seen)
+	assert.Equal(t, "stale", req.Header.Get("Authorization"), "the caller's request must not be mutated")
+
+	authz.setToken("rotated")
+	assert.Equal(t, "rotated", authz.currentToken())
+}
+
+// roundTripFunc lets a test stand in for http.DefaultClient's transport.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestConnect_TargetsProduction(t *testing.T) {
+	// Connect uses http.DefaultClient; swap its transport so the test proves
+	// where requests go without contacting the real API.
+	var hosts []string
+	orig := http.DefaultClient.Transport
+	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Scheme+"://"+r.URL.Host+r.URL.Path)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"prod-token","expires_in":86400,"token_type":"Bearer"}`)),
+			Request:    r,
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultClient.Transport = orig })
+
+	conn, err := Connect("id", "secret")
+	require.NoError(t, err)
+	assert.Equal(t, sayari.Environments.Production, conn.baseURL)
+	assert.Equal(t, []string{"https://api.sayari.com/oauth/token"}, hosts)
+	assert.Equal(t, "prod-token", conn.auth.currentToken())
+}
+
+func TestConnection_RetriedPOSTResendsTheFullBody(t *testing.T) {
+	type attempt struct {
+		auth string
+		body string
+	}
+	attempts := make(chan attempt, 4)
+	var calls int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
+	})
+	mux.HandleFunc("/v1/resolution", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		attempts <- attempt{auth: r.Header.Get("Authorization"), body: string(body)}
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"fields":{"name":["Acme"]},"data":[{"entity_id":"ent-9","label":"Acme","profile":"corporate","score":91.5,"type":"company"}]}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	conn, err := ConnectTo("id", "secret", srv.URL)
+	require.NoError(t, err)
+
+	resp, err := conn.Resolution.ResolutionPost(context.Background(), &sayari.ResolutionPost{
+		Body: &sayari.ResolutionBody{Name: []string{"Acme"}, Address: []string{"1 Main St"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Data, 1)
+	assert.Equal(t, "ent-9", resp.Data[0].EntityId)
+
+	require.Len(t, attempts, 2, "the 503 must be retried exactly once")
+	first, second := <-attempts, <-attempts
+	assert.JSONEq(t, `{"name":["Acme"],"address":["1 Main St"]}`, first.body)
+	assert.Equal(t, first.body, second.body, "the retry must carry the same body")
+	assert.Equal(t, "tok", first.auth)
+	assert.Equal(t, "tok", second.auth)
+}
+
+func TestReplayingClient(t *testing.T) {
+	bodies := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies <- string(b)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	client := &replayingClient{base: http.DefaultClient}
+
+	t.Run("same request sent twice carries its body both times", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(`{"a":1}`))
+		require.NoError(t, err)
+		for i := 0; i < 2; i++ {
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, `{"a":1}`, <-bodies)
+		}
+	})
+
+	t.Run("bodiless request passes through", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, "", <-bodies)
+	})
+
+	t.Run("GetBody failure is returned without sending", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader("x"))
+		require.NoError(t, err)
+		wantErr := errors.New("cannot rewind")
+		req.GetBody = func() (io.ReadCloser, error) { return nil, wantErr }
+		_, err = client.Do(req)
+		assert.ErrorIs(t, err, wantErr)
+		assert.Len(t, bodies, 0)
+	})
+}
