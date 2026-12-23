@@ -3,8 +3,11 @@ package sdk
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +73,53 @@ func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
 	return a.base.Do(authed)
 }
 
+// ReplayRefusedError reports a retry the SDK declined to send because the server may already have applied the first attempt.
+type ReplayRefusedError struct {
+	Method         string
+	Path           string
+	PreviousStatus int
+}
+
+func (e *ReplayRefusedError) Error() string {
+	return fmt.Sprintf("not retrying %s %s: the previous attempt returned %d and may already have been applied", e.Method, e.Path, e.PreviousStatus)
+}
+
+var readOnlyPOSTPaths = []string{
+	"/oauth/token",
+	"/v1/resolution",
+	"/v1/search/entity",
+	"/v1/search/record",
+	"/v1/trade/search/shipments",
+	"/v1/trade/search/suppliers",
+	"/v1/trade/search/buyers",
+}
+
+func replaySafe(req *http.Request, previousStatus int) bool {
+	if previousStatus == http.StatusTooManyRequests {
+		return true
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+		return true
+	case http.MethodPost:
+		for _, path := range readOnlyPOSTPaths {
+			if strings.HasSuffix(req.URL.Path, path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sentBody replaces a sent request's body so a later attempt with the same *http.Request knows the previous outcome.
+type sentBody struct {
+	status int
+}
+
+func (*sentBody) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (*sentBody) Close() error { return nil }
+
 // replayingClient gives each attempt a fresh body because the generated retrier re-sends the same *http.Request, whose body is already drained.
 type replayingClient struct {
 	base core.HTTPClient
@@ -79,13 +129,21 @@ func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
 	if req.Body == nil || req.Body == http.NoBody || req.GetBody == nil {
 		return r.base.Do(req)
 	}
+	if previous, retried := req.Body.(*sentBody); retried && !replaySafe(req, previous.status) {
+		return nil, &ReplayRefusedError{Method: req.Method, Path: req.URL.Path, PreviousStatus: previous.status}
+	}
 	body, err := req.GetBody()
 	if err != nil {
 		return nil, err
 	}
 	replay := req.Clone(req.Context())
 	replay.Body = body
-	return r.base.Do(replay)
+	resp, err := r.base.Do(replay)
+	if err != nil {
+		return nil, err
+	}
+	req.Body = &sentBody{status: resp.StatusCode}
+	return resp, nil
 }
 
 func authorizedTransport(base core.HTTPClient, tokens *tokenStore) core.HTTPClient {

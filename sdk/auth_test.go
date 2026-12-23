@@ -391,6 +391,50 @@ func TestConnection_RetriedPOSTResendsTheFullBody(t *testing.T) {
 	assert.Equal(t, "tok", second.auth)
 }
 
+func createProjectServer(t *testing.T, statuses ...int) (*Connection, *int32) {
+	t.Helper()
+	var calls int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
+	})
+	mux.HandleFunc("/v1/projects", func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if int(n) <= len(statuses) {
+			w.WriteHeader(statuses[n-1])
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	conn, err := connect("id", "secret", srv.URL, newFakeTimer().after, tokenRequestTimeout)
+	require.NoError(t, err)
+	return conn, &calls
+}
+
+func TestConnection_AmbiguousWriteFailureIsNotReplayed(t *testing.T) {
+	conn, calls := createProjectServer(t, http.StatusServiceUnavailable)
+
+	_, err := conn.Project.CreateProject(context.Background(), &sayari.CreateProjectRequest{Label: "p"})
+
+	var refused *ReplayRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, http.MethodPost, refused.Method)
+	assert.Equal(t, "/v1/projects", refused.Path)
+	assert.Equal(t, http.StatusServiceUnavailable, refused.PreviousStatus)
+	assert.Equal(t, int32(1), atomic.LoadInt32(calls), "a write the server may have applied must not be sent again")
+}
+
+func TestConnection_RateLimitedWriteIsReplayed(t *testing.T) {
+	conn, calls := createProjectServer(t, http.StatusTooManyRequests)
+
+	_, err := conn.Project.CreateProject(context.Background(), &sayari.CreateProjectRequest{Label: "p"})
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), atomic.LoadInt32(calls))
+}
+
 func TestReplayingClient(t *testing.T) {
 	bodies := make(chan string, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -401,14 +445,25 @@ func TestReplayingClient(t *testing.T) {
 	t.Cleanup(srv.Close)
 	client := &replayingClient{base: http.DefaultClient}
 
-	t.Run("same request sent twice carries its body both times", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(`{"a":1}`))
+	t.Run("read-only POST sent twice carries its body both times", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/search/entity", strings.NewReader(`{"a":1}`))
 		require.NoError(t, err)
 		for i := 0; i < 2; i++ {
 			resp, err := client.Do(req)
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 			assert.Equal(t, `{"a":1}`, <-bodies)
+		}
+	})
+
+	t.Run("idempotent PUT sent twice carries its body both times", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPut, srv.URL+"/v1/thing", strings.NewReader(`{"b":2}`))
+		require.NoError(t, err)
+		for i := 0; i < 2; i++ {
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, `{"b":2}`, <-bodies)
 		}
 	})
 
