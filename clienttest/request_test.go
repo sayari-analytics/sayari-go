@@ -92,7 +92,7 @@ func TestPathParametersAreEscaped(t *testing.T) {
 
 	reqs := srv.requests()
 	require.Len(t, reqs, 1)
-	assert.Equal(t, "/v1/entity_summary/a%2Fb%20c%3Fd", reqs[0].RawPath)
+	assert.Equal(t, "/v1/entity_summary/a%2Fb%20c%3Fd", reqs[0].EscapedPath)
 	assert.Empty(t, reqs[0].Query, "a '?' in an ID must not start a query string")
 }
 
@@ -162,8 +162,8 @@ func TestPerRequestOptions(t *testing.T) {
 	t.Run("HTTP client can be overridden per request", func(t *testing.T) {
 		srv := newServer(t, always(http.StatusOK, `{}`))
 		var clientCalls, requestCalls int
-		c := srv.newClient(option.WithHTTPClient(countingClient{n: &clientCalls}))
-		_, err := c.Entity.EntitySummary(context.Background(), "id", option.WithHTTPClient(countingClient{n: &requestCalls}))
+		c := srv.newClient(option.WithHTTPClient(countingClient{sent: &clientCalls}))
+		_, err := c.Entity.EntitySummary(context.Background(), "id", option.WithHTTPClient(countingClient{sent: &requestCalls}))
 		require.NoError(t, err)
 		_, err = c.Entity.EntitySummary(context.Background(), "id")
 		require.NoError(t, err)
@@ -172,11 +172,10 @@ func TestPerRequestOptions(t *testing.T) {
 	})
 }
 
-// countingClient is a core.HTTPClient that counts the requests it sends.
-type countingClient struct{ n *int }
+type countingClient struct{ sent *int }
 
 func (c countingClient) Do(r *http.Request) (*http.Response, error) {
-	*c.n++
+	*c.sent++
 	return http.DefaultClient.Do(r)
 }
 

@@ -18,23 +18,25 @@ import (
 	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
-// endpoint pins one generated client method to the HTTP contract it must
-// produce: verb, path (with path parameters substituted) and the status
-// codes it maps to typed errors. A regeneration that changes any of these
-// fails here.
+// endpoint pins a generated method's verb, path and typed-error statuses so a regeneration that changes any of them fails.
 type endpoint struct {
 	name       string
 	method     string
 	path       string
 	errorCodes []int
-	// okBody is the 200 response body; "{}" when empty.
-	okBody string
-	call   func(ctx context.Context, c *client.Client) (interface{}, error)
+	okBody     string
+	call       func(ctx context.Context, c *client.Client) (interface{}, error)
+}
+
+func (e endpoint) successBody() string {
+	if e.okBody == "" {
+		return `{}`
+	}
+	return e.okBody
 }
 
 func codes(c ...int) []int { return c }
 
-// endpoints lists every method of every service client.
 var endpoints = []endpoint{
 	{name: "Attributes.PostAttribute", method: http.MethodPost, path: "/v1/attribute", errorCodes: codes(400, 401, 405, 429, 500, 502, 520), call: func(ctx context.Context, c *client.Client) (interface{}, error) {
 		return c.Attributes.PostAttribute(ctx, &sayari.AddAttribute{})
@@ -262,8 +264,7 @@ var endpoints = []endpoint{
 	}},
 }
 
-// typedErrors maps each status code to a check that err is the typed error
-// the generated client documents for it.
+// typedErrors checks that err is the typed error the generated client documents for each status.
 var typedErrors = map[int]func(err error) (int, bool){
 	400: func(err error) (int, bool) {
 		var e *sayari.BadRequest
@@ -348,9 +349,7 @@ func errorBody(code int) string {
 }
 
 func TestEndpointsCoverEveryServiceMethod(t *testing.T) {
-	// Every exported method of every service client on client.Client must
-	// have an entry in endpoints, and every entry must name a real method, so
-	// a regeneration that adds, removes or renames an endpoint fails here.
+	// A regeneration that adds, removes or renames a service method must fail until endpoints is updated.
 	generated := map[string]bool{}
 	rootType := reflect.TypeOf(client.Client{})
 	for i := 0; i < rootType.NumField(); i++ {
@@ -391,11 +390,7 @@ func TestEndpoints_SendMethodPathAndHeaders(t *testing.T) {
 	for _, e := range endpoints {
 		e := e
 		t.Run(e.name, func(t *testing.T) {
-			okBody := e.okBody
-			if okBody == "" {
-				okBody = `{}`
-			}
-			srv := newServer(t, always(http.StatusOK, okBody))
+			srv := newServer(t, always(http.StatusOK, e.successBody()))
 			c := srv.newClient(option.WithHTTPHeader(http.Header{"Authorization": {"Bearer test"}, "X-Client": {"clienttest"}}))
 
 			resp, err := e.call(context.Background(), c)

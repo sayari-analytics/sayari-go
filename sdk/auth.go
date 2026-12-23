@@ -17,16 +17,12 @@ import (
 )
 
 const (
-	// refreshLeadTime is how long before expiry the token is refreshed.
 	refreshLeadTime = time.Hour
-	// minRefreshDelay bounds how often the token can be refreshed, so a
-	// server returning a very short expiry cannot cause a tight refresh loop.
-	minRefreshDelay = 10 * time.Second
-	// refreshRetryDelay is how long to wait before retrying a failed refresh.
+	// minRefreshDelay stops a server returning a very short expiry from causing a tight refresh loop.
+	minRefreshDelay   = 10 * time.Second
 	refreshRetryDelay = time.Minute
 )
 
-// ErrEmptyAccessToken is returned when the auth endpoint responds without a token.
 var ErrEmptyAccessToken = errors.New("auth endpoint returned an empty access token")
 
 type Connection struct {
@@ -36,14 +32,11 @@ type Connection struct {
 	baseURL string
 
 	auth *authorizer
-	// after returns a channel that fires once the given duration has elapsed.
-	// It is time.After in production and replaced in tests.
+	// after is time.After in production; tests replace it to drive token refreshes.
 	after func(time.Duration) <-chan time.Time
 }
 
-// authorizer is a core.HTTPClient that sets the current bearer token on every
-// request. Refreshing the token only swaps the stored value, so the generated
-// clients (and their base URL and headers) are never rebuilt.
+// authorizer swaps the bearer token in place so a refresh never rebuilds the generated clients or loses their base URL and headers.
 type authorizer struct {
 	base  core.HTTPClient
 	mu    sync.RWMutex
@@ -62,22 +55,17 @@ func (a *authorizer) currentToken() string {
 	return a.token
 }
 
-// Do implements core.HTTPClient.
 func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
 	authed := req.Clone(req.Context())
 	authed.Header.Set("Authorization", a.currentToken())
 	return a.base.Do(authed)
 }
 
-// replayingClient is a core.HTTPClient that gives every attempt a fresh copy of
-// the request body. The generated retrier re-sends the same *http.Request on
-// 408/429/5xx responses, and without this the second attempt of any request
-// with a body fails with "ContentLength=N with Body length 0".
+// replayingClient gives each attempt a fresh body because the generated retrier re-sends the same *http.Request, whose body is already drained.
 type replayingClient struct {
 	base core.HTTPClient
 }
 
-// Do implements core.HTTPClient.
 func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
 	if req.Body == nil || req.Body == http.NoBody || req.GetBody == nil {
 		return r.base.Do(req)
@@ -149,9 +137,7 @@ func getToken(id, secret, baseURL string) (*sayari.AuthResponse, error) {
 	return tokenResponse, nil
 }
 
-// refreshDelay returns how long to wait before refreshing a token that expires
-// in expiresIn seconds: one hour before expiry, or half way to expiry for
-// tokens that live less than two hours, but never less than minRefreshDelay.
+// Tokens living under two refresh lead times are refreshed half way to expiry instead of one lead time before it.
 func refreshDelay(expiresIn int) time.Duration {
 	lifetime := time.Duration(expiresIn) * time.Second
 	delay := lifetime - refreshLeadTime
@@ -164,9 +150,7 @@ func refreshDelay(expiresIn int) time.Duration {
 	return delay
 }
 
-// maintainToken refreshes the bearer token before it expires, forever. A
-// failed refresh is logged and retried, since the current token normally
-// remains valid for up to refreshLeadTime longer.
+// A failed refresh is retried rather than fatal because the current token normally stays valid for refreshLeadTime longer.
 func (c *Connection) maintainToken(expiresIn int) {
 	wait := refreshDelay(expiresIn)
 	for {

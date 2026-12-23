@@ -20,7 +20,6 @@ import (
 	sayari "github.com/sayari-analytics/sayari-go/generated/go"
 )
 
-// writeCSV writes content to a temp file and returns its path.
 func writeCSV(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "entities.csv")
@@ -105,8 +104,7 @@ func TestScreenCSVEntities_MapsEveryResolutionColumn(t *testing.T) {
 	api.summary = func(id string) reply { return summaryFor(id, false) }
 	conn, _ := connectFake(t, api)
 
-	// Header names are case- and space-insensitive, and repeated columns
-	// contribute multiple values in column order.
+	// Header names are case- and space-insensitive; repeated columns contribute values in column order.
 	path := writeCSV(t, "NAME,Address,Address,Date Of Birth,Contact,Identifier,Identifier\n"+
 		"Jane Doe,1 Main St,Springfield,1970-01-01,jane@example.com,USA_AK_ENTITY_NO,arg_igj_number\n")
 
@@ -287,8 +285,7 @@ func TestScreenCSVEntities_CancelledContext(t *testing.T) {
 }
 
 func TestScreenCSVEntities_ReturnsEveryResult(t *testing.T) {
-	// Guards against results being dropped when the workers finish while a
-	// result is still in flight.
+	// Guards against dropping a result still in flight when the workers finish.
 	const rows = 40
 	api := newFakeAPI(t, tokenReply("tok", 86400))
 	api.resolve = func(q url.Values) reply {
@@ -341,7 +338,6 @@ func TestMapCSV(t *testing.T) {
 	assert.EqualError(t, err, "column 'email' does not match to resolution field")
 }
 
-// captureLog redirects the standard logger for the duration of the test.
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
@@ -352,9 +348,7 @@ func captureLog(t *testing.T) *bytes.Buffer {
 }
 
 func TestScreenCSVEntities_LogsAndErrorsCarryNoCellValues(t *testing.T) {
-	// Screened-party data is sensitive: failures are located by CSV line,
-	// column index or entity ID, never by cell value, in logs and in returned
-	// errors (which callers commonly log).
+	// Callers commonly log returned errors, so errors must locate failures by line, column or entity ID like logs do.
 	sensitive := []string{"Jane Q Sensitive", "42 Private Lane", "jane@secret.example", "1961-07-04", "P1234567", "Atlantis", "spaceship"}
 	assertClean := func(t *testing.T, texts ...string) {
 		t.Helper()

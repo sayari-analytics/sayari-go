@@ -18,8 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # golangci-lint v1.64.8 is built with go1.24 and cannot typecheck
-      # against a newer toolchain's stdlib, so pin the lint job's Go.
+      # golangci-lint v1.64.8 is built with go1.24 and cannot typecheck a newer stdlib, so pin Go to match.
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24.x'

@@ -231,18 +231,16 @@ func TestAuthorizer_OverridesAuthorizationWithoutMutatingRequest(t *testing.T) {
 	assert.Equal(t, "rotated", authz.currentToken())
 }
 
-// roundTripFunc lets a test stand in for http.DefaultClient's transport.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestConnect_TargetsProduction(t *testing.T) {
-	// Connect uses http.DefaultClient; swap its transport so the test proves
-	// where requests go without contacting the real API.
-	var hosts []string
+	// Connect uses http.DefaultClient, so swapping its transport proves the target without contacting the real API.
+	var requestedURLs []string
 	orig := http.DefaultClient.Transport
 	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		hosts = append(hosts, r.URL.Scheme+"://"+r.URL.Host+r.URL.Path)
+		requestedURLs = append(requestedURLs, r.URL.Scheme+"://"+r.URL.Host+r.URL.Path)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"application/json"}},
@@ -255,7 +253,7 @@ func TestConnect_TargetsProduction(t *testing.T) {
 	conn, err := Connect("id", "secret")
 	require.NoError(t, err)
 	assert.Equal(t, sayari.Environments.Production, conn.baseURL)
-	assert.Equal(t, []string{"https://api.sayari.com/oauth/token"}, hosts)
+	assert.Equal(t, []string{"https://api.sayari.com/oauth/token"}, requestedURLs)
 	assert.Equal(t, "prod-token", conn.auth.currentToken())
 }
 

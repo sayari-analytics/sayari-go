@@ -21,11 +21,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// The tests in this file exercise the live Sayari API. They run only when
-// CLIENT_ID and CLIENT_SECRET are set (directly, or via ../.env) and are
-// skipped otherwise, so the mocked tests in this package always run. Set
-// BASE_URL to target a non-production instance.
-
 var (
 	api      *Connection
 	limit    = 2 // limit to speed things up
@@ -34,16 +29,12 @@ var (
 	liveSkip string
 )
 
-// requireLive connects to the live API once per test binary, skipping the
-// calling test when no credentials are configured and failing it when the
-// credentials are present but the connection cannot be made.
+// requireLive skips without credentials so the mocked tests always run, but fails when credentials exist and connecting fails.
 func requireLive(t *testing.T) {
 	t.Helper()
 	liveOnce.Do(func() {
 		// load ENV file if ENV vars are not set
 		if os.Getenv("CLIENT_ID") == "" || os.Getenv("CLIENT_SECRET") == "" {
-			// A missing .env simply means no credentials are configured;
-			// any other failure (e.g. a malformed file) is reported.
 			if err := godotenv.Load("../.env"); err != nil && !errors.Is(err, os.ErrNotExist) {
 				liveErr = fmt.Errorf("failed to load ../.env: %w", err)
 				return

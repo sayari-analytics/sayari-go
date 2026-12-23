@@ -17,10 +17,9 @@ import (
 	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
-// failThenSucceed answers status for the first `failures` requests, then 200.
 func failThenSucceed(status, failures int, okBody string) func(int, observed) response {
-	return func(n int, _ observed) response {
-		if n <= failures {
+	return func(requestNumber int, _ observed) response {
+		if requestNumber <= failures {
 			return response{status: status, body: errorBody(status)}
 		}
 		return response{status: http.StatusOK, body: okBody}
@@ -108,8 +107,7 @@ func TestContext_CancelledBeforeRequestSendsNothing(t *testing.T) {
 }
 
 func TestContext_DeadlineWhileServerIsSlow(t *testing.T) {
-	// The handler waits for the client to give up rather than sleeping, so
-	// closing the server never blocks on it.
+	// The handler waits on the request context, not a sleep, so closing the server never blocks.
 	block := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {

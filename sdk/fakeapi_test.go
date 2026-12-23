@@ -12,7 +12,6 @@ import (
 	"time"
 )
 
-// reply is a canned HTTP response served by fakeAPI.
 type reply struct {
 	status int
 	body   string
@@ -24,7 +23,6 @@ func tokenReply(token string, expiresIn int) reply {
 	return okJSON(fmt.Sprintf(`{"access_token":%q,"expires_in":%d,"token_type":"Bearer"}`, token, expiresIn))
 }
 
-// recordedRequest is what fakeAPI observed for one request.
 type recordedRequest struct {
 	Method string
 	Path   string
@@ -33,17 +31,14 @@ type recordedRequest struct {
 	Body   map[string]interface{}
 }
 
-// fakeAPI is an httptest server standing in for the Sayari API. Handlers never
-// touch *testing.T: everything is recorded under mu and asserted by the test
-// goroutine, so a request that arrives after a test finished cannot panic.
+// fakeAPI handlers never touch *testing.T; tests assert on recorded requests, so a request arriving after a test ends cannot panic.
 type fakeAPI struct {
 	srv *httptest.Server
 
 	mu       sync.Mutex
 	tokens   []reply // served in order for POST /oauth/token; the last one repeats
 	requests []recordedRequest
-	// resolve and summary produce replies for GET /v1/resolution and
-	// GET /v1/entity_summary/{id}. A nil func answers 404.
+	// A nil resolve or summary answers 404.
 	resolve func(q url.Values) reply
 	summary func(id string) reply
 }
@@ -99,7 +94,6 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(rep.body))
 }
 
-// recorded returns a copy of every request seen so far, optionally filtered by path prefix.
 func (f *fakeAPI) recorded(pathPrefix string) []recordedRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -112,9 +106,7 @@ func (f *fakeAPI) recorded(pathPrefix string) []recordedRequest {
 	return out
 }
 
-// fakeTimer replaces time.After in Connection so token refreshes are driven
-// by the test. Each call to after reports the requested wait on waits and
-// blocks the refresh loop until the test sends on fire.
+// fakeTimer reports each requested wait on waits and blocks the refresh loop until the test sends on fire.
 type fakeTimer struct {
 	waits chan time.Duration
 	fire  chan time.Time
@@ -129,8 +121,6 @@ func (f *fakeTimer) after(d time.Duration) <-chan time.Time {
 	return f.fire
 }
 
-// nextWait returns the wait the refresh loop requested next, failing the test
-// if it does not ask within the timeout.
 func (f *fakeTimer) nextWait(t *testing.T) time.Duration {
 	t.Helper()
 	select {
@@ -142,7 +132,6 @@ func (f *fakeTimer) nextWait(t *testing.T) time.Duration {
 	}
 }
 
-// connectFake connects to the fake API with a test-driven refresh timer.
 func connectFake(t *testing.T, f *fakeAPI) (*Connection, *fakeTimer) {
 	t.Helper()
 	timer := newFakeTimer()

@@ -38,15 +38,11 @@ var attributeFieldsMap = map[string]string{
 	entityType:  "Must be from the enum set",
 }
 
-// ErrMissingHeader is returned when the CSV to screen has no header row.
 var ErrMissingHeader = errors.New("csv has no header row")
 
-// screenCSV resolves and summarizes each row received on csvDataChan. It stops
-// early, reporting on errChan, on the first error other than ErrNoMatchFound,
-// and abandons any pending send once ctx is cancelled.
-// csvRow is a data row of the CSV together with its 1-based line number in
-// the file, so failures can be located without logging the row's contents
-// (screened-party names, identifiers and addresses are sensitive).
+const firstDataLine = 2
+
+// csvRow carries its line number so failures are located without logging sensitive screened-party data.
 type csvRow struct {
 	line   int
 	fields []string
@@ -60,7 +56,7 @@ func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]
 		// Attempt to resolve each entity
 		entityID, err := resolveEntity(ctx, c, attributeColMap, data)
 		if err != nil {
-			// stop if we have an error more serious than being unable to resolve
+			// return if we have an error more serious than being unable to resolve
 			if !errors.Is(err, ErrNoMatchFound) {
 				sendErr(ctx, errChan, err)
 				return
@@ -95,11 +91,7 @@ func sendErr(ctx context.Context, errChan chan<- error, err error) {
 	}
 }
 
-// ScreenCSVEntities resolves every row of the CSV at csvPath to an entity and
-// fetches its summary. It returns the entities with risks, those without, and
-// the rows that could not be resolved. The first row must be a header whose
-// columns are all resolution fields (see attributeFieldsMap). Any error other
-// than an unresolvable row aborts the whole screen.
+// ScreenCSVEntities returns entities with risks, entities without, and unresolvable rows; any other error aborts the whole screen.
 func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*sayari.EntitySummaryResponse, []*sayari.EntitySummaryResponse, [][]string, error) {
 	var riskyEntities []*sayari.EntitySummaryResponse
 	var nonRiskyEntities []*sayari.EntitySummaryResponse
@@ -114,8 +106,7 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 		return nil, nil, nil, ErrMissingHeader
 	}
 
-	// Use the header row to map which columns contain which attribute. This
-	// is done before any worker starts so the map is never written concurrently.
+	// Mapped before any worker starts so the map is never written concurrently.
 	attributeColMap := make(map[string][]int)
 	if err := mapCSV(rows[0], attributeColMap); err != nil {
 		return nil, nil, nil, err
@@ -125,11 +116,10 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Results are unbuffered so that every result has been received by the
-	// time the workers finish, and "done" cannot overtake a pending result.
 	// concurrency reduced from 3 -> 1 to cope with rate limiting
 	numWorkers := 1
 	csvDataChan := make(chan csvRow)
+	// Unbuffered results are all received before the workers finish, so done cannot overtake a pending result.
 	summaryChan := make(chan sayari.EntitySummaryResponse)
 	unresolvedChan := make(chan []string)
 	errChan := make(chan error)
@@ -141,13 +131,12 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 		go screenCSV(ctx, c, attributeColMap, csvDataChan, summaryChan, unresolvedChan, &wg, errChan)
 	}
 
-	// send data rows to workers
+	// send data to workers
 	go func() {
 		defer close(csvDataChan)
 		for i, row := range rows[1:] {
 			select {
-			// rows[0] is the header on line 1, so rows[1:][i] is on line i+2
-			case csvDataChan <- csvRow{line: i + 2, fields: row}:
+			case csvDataChan <- csvRow{line: firstDataLine + i, fields: row}:
 			case <-ctx.Done():
 				return
 			}
@@ -218,13 +207,19 @@ func mapCSV(row []string, attributeColMap map[string][]int) error {
 	return nil
 }
 
-// InvalidCellError reports a CSV cell whose value is not valid for its column.
-// It locates the cell by line and column only: the value itself is omitted
-// because rows hold screened-party data that must not end up in logs.
+// InvalidCellError omits the cell's value because rows hold screened-party data that must not end up in logs.
 type InvalidCellError struct {
 	Line   int    // 1-based line in the CSV file
 	Column int    // 1-based column in the CSV file
 	Field  string // resolution field of the column, e.g. "country"
+}
+
+func isStrongOrWeakIdentifierType(value string) bool {
+	if _, err := sayari.NewIdentifierTypeFromString(value); err == nil {
+		return true
+	}
+	_, err := sayari.NewWeakIdentifierTypeFromString(value)
+	return err == nil
 }
 
 func (e *InvalidCellError) Error() string {
@@ -244,19 +239,13 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 		}
 	}
 
-	// The generated query encoder cannot serialize the BothIdentifierTypes
-	// union (it has no url-tagged fields), so Resolution.Identifier would be
-	// silently dropped. Validate each identifier type here and send it as an
-	// explicit "identifier" query parameter instead.
+	// The generated encoder silently drops the BothIdentifierTypes union, so identifiers are sent as an explicit query parameter.
 	identifiers := url.Values{}
 	if colNums, ok := attributeColMap[identifier]; ok {
 		for _, colNum := range colNums {
 			providedIdentifier := strings.ToLower(row[colNum])
-			// accept a strong identifier type, falling back to a weak one
-			if _, err := sayari.NewIdentifierTypeFromString(providedIdentifier); err != nil {
-				if _, err := sayari.NewWeakIdentifierTypeFromString(providedIdentifier); err != nil {
-					return "", invalid(colNum, identifier)
-				}
+			if !isStrongOrWeakIdentifierType(providedIdentifier) {
+				return "", invalid(colNum, identifier)
 			}
 			identifiers.Add(identifier, providedIdentifier)
 		}
