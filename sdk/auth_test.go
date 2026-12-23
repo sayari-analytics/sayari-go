@@ -39,7 +39,7 @@ func TestConnectTo_RequestsTokenWithClientCredentials(t *testing.T) {
 
 func TestConnectTo_AuthorizesAPICallsAgainstConfiguredBaseURL(t *testing.T) {
 	api := newFakeAPI(t, tokenReply("token-1", 86400))
-	api.summary = func(id string) reply { return okJSON(summaryBody) }
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
 
 	conn, err := ConnectTo("id", "secret", api.URL())
 	require.NoError(t, err)
@@ -144,7 +144,7 @@ func TestConnectTo_UnreachableServer(t *testing.T) {
 
 func TestMaintainToken_RefreshesTokenKeepingBaseURLAndHeaders(t *testing.T) {
 	api := newFakeAPI(t, tokenReply("token-1", 7200), tokenReply("token-2", 86400))
-	api.summary = func(id string) reply { return okJSON(summaryBody) }
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
 
 	conn, timer := connectFake(t, api)
 	assert.Equal(t, time.Hour, timer.nextWait(t), "a 2h token is refreshed one hour before expiry")
@@ -267,7 +267,7 @@ func TestConnection_RetriedPOSTResendsTheFullBody(t *testing.T) {
 	attempts := make(chan attempt, 4)
 	var calls int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
 	})
 	mux.HandleFunc("/v1/resolution", func(w http.ResponseWriter, r *http.Request) {

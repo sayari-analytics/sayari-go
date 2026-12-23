@@ -111,7 +111,7 @@ func TestContext_DeadlineWhileServerIsSlow(t *testing.T) {
 	// The handler waits for the client to give up rather than sleeping, so
 	// closing the server never blocks on it.
 	block := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 		case <-block:
