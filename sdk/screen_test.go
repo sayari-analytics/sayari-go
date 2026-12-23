@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -268,6 +269,63 @@ func TestScreenCSVEntities_APIErrorsAbortTheScreen(t *testing.T) {
 	})
 }
 
+func TestScreenCSVEntities_NullResponseBodiesAbortTheScreen(t *testing.T) {
+	t.Run("resolution", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply { return okJSON(`null`) }
+		conn, _ := connectFake(t, api)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, "Name\nA\n"))
+		require.ErrorIs(t, err, ErrEmptyResponse)
+		assert.Contains(t, err.Error(), "CSV line 2")
+	})
+
+	t.Run("resolution with a null match", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply { return okJSON(`{"fields":{},"data":[null]}`) }
+		conn, _ := connectFake(t, api)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, "Name\nA\n"))
+		require.ErrorIs(t, err, ErrEmptyResponse)
+	})
+
+	t.Run("entity summary", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+		api.summary = func(string) reply { return okJSON(`null`) }
+		conn, _ := connectFake(t, api)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, "Name\nA\n"))
+		require.ErrorIs(t, err, ErrEmptyResponse)
+		assert.Contains(t, err.Error(), "CSV line 2")
+		assert.Contains(t, err.Error(), "ent-1")
+	})
+}
+
+func TestScreenCSVEntities_ReportsPhysicalLineNumbers(t *testing.T) {
+	tests := []struct {
+		name, csv string
+		wantLine  int
+	}{
+		{"blank line before the row", "Name,Country\n\nAcme,Atlantis\n", 3},
+		{"quoted multiline field in an earlier row", "Name,Country\n\"Multi\nLine\",USA\nAcme,Atlantis\n", 4},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, tokenReply("tok", 86400))
+			api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+			api.summary = func(id string) reply { return summaryFor(id, false) }
+			conn, _ := connectFake(t, api)
+
+			_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, tc.csv))
+			var cellErr *InvalidCellError
+			require.ErrorAs(t, err, &cellErr)
+			assert.Equal(t, tc.wantLine, cellErr.Line)
+		})
+	}
+}
+
 func TestScreenCSVEntities_CancelledContext(t *testing.T) {
 	api := newFakeAPI(t, tokenReply("tok", 86400))
 	api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
@@ -282,6 +340,9 @@ func TestScreenCSVEntities_CancelledContext(t *testing.T) {
 	assert.Nil(t, clean)
 	assert.Nil(t, unresolved)
 	assert.Empty(t, api.recorded("/v1/"), "a cancelled screen must not call the API")
+
+	_, _, _, err = conn.ScreenCSVEntities(ctx, filepath.Join(t.TempDir(), "missing.csv"))
+	assert.ErrorIs(t, err, context.Canceled, "a cancelled screen must not read the CSV")
 }
 
 func TestScreenCSVEntities_ReturnsEveryResult(t *testing.T) {
@@ -375,6 +436,37 @@ func TestScreenCSVEntities_LogsAndErrorsCarryNoCellValues(t *testing.T) {
 		assert.Contains(t, out, "CSV line 2")
 		assert.Contains(t, out, "ent-7")
 		assertClean(t, out, err.Error())
+	})
+
+	t.Run("resolution transport failure", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
+		})
+		mux.HandleFunc("/v1/resolution", func(w http.ResponseWriter, _ *http.Request) {
+			hijacker, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			netConn, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = netConn.Close()
+			}
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		conn, err := connect("id", "secret", srv.URL, newFakeTimer().after, tokenRequestTimeout)
+		require.NoError(t, err)
+		logs := captureLog(t)
+
+		_, _, _, err = conn.ScreenCSVEntities(context.Background(), writeCSV(t,
+			"Name,Address,Contact,Date of Birth,Identifier\n"+strings.Join(sensitive[:4], ",")+",aer_free_zone_license\n"))
+		var urlErr *url.Error
+		require.ErrorAs(t, err, &urlErr)
+		assert.Contains(t, urlErr.URL, "/v1/resolution")
+		assert.NotContains(t, urlErr.URL, "?")
+		for _, v := range append(sensitive[:4], "aer_free_zone_license") {
+			assert.NotContains(t, err.Error(), url.QueryEscape(v))
+		}
+		assertClean(t, logs.String(), err.Error())
 	})
 
 	invalidCells := []struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -16,6 +17,8 @@ import (
 )
 
 var ErrNoMatchFound = errors.New("no match found for this entity")
+
+var ErrEmptyResponse = errors.New("API returned an empty response body")
 
 const (
 	name        = "name"
@@ -39,8 +42,6 @@ var attributeFieldsMap = map[string]string{
 }
 
 var ErrMissingHeader = errors.New("csv has no header row")
-
-const firstDataLine = 2
 
 // csvRow carries its line number so failures are located without logging sensitive screened-party data.
 type csvRow struct {
@@ -76,6 +77,10 @@ func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]
 			sendErr(ctx, errChan, err)
 			return
 		}
+		if entitySummary == nil {
+			sendErr(ctx, errChan, fmt.Errorf("entity summary for CSV line %d, entity ID '%v': %w", data.line, entityID, ErrEmptyResponse))
+			return
+		}
 		select {
 		case summaryChan <- *entitySummary:
 		case <-ctx.Done():
@@ -98,17 +103,14 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	var unresolved [][]string
 
 	// Load in CSV
-	rows, err := loadCSV(csvPath)
+	header, rows, err := loadCSV(ctx, csvPath)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	if len(rows) == 0 {
-		return nil, nil, nil, ErrMissingHeader
 	}
 
 	// Mapped before any worker starts so the map is never written concurrently.
 	attributeColMap := make(map[string][]int)
-	if err := mapCSV(rows[0], attributeColMap); err != nil {
+	if err := mapCSV(header, attributeColMap); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -134,9 +136,9 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	// send data to workers
 	go func() {
 		defer close(csvDataChan)
-		for i, row := range rows[1:] {
+		for _, row := range rows {
 			select {
-			case csvDataChan <- csvRow{line: firstDataLine + i, fields: row}:
+			case csvDataChan <- row:
 			case <-ctx.Done():
 				return
 			}
@@ -173,20 +175,40 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	}
 }
 
-func loadCSV(csvPath string) ([][]string, error) {
+func loadCSV(ctx context.Context, csvPath string) ([]string, []csvRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	data, err := os.Open(csvPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer data.Close()
 
 	reader := csv.NewReader(data)
-	rows, err := reader.ReadAll()
+	header, err := reader.Read()
+	if errors.Is(err, io.EOF) {
+		return nil, nil, ErrMissingHeader
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return rows, nil
+	var rows []csvRow
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		fields, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			return header, rows, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		line, _ := reader.FieldPos(0)
+		rows = append(rows, csvRow{line: line, fields: fields})
+	}
 }
 
 // determine which fields are in which columns
@@ -295,11 +317,33 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 	}
 	entity, err := c.Resolution.Resolution(ctx, &entityInfo, opts...)
 	if err != nil {
-		return "", err
+		return "", withoutQuery(err)
 	}
-
+	if entity == nil {
+		return "", fmt.Errorf("resolution for CSV line %d: %w", data.line, ErrEmptyResponse)
+	}
 	if len(entity.Data) == 0 {
 		return "", ErrNoMatchFound
 	}
+	if entity.Data[0] == nil {
+		return "", fmt.Errorf("resolution match for CSV line %d: %w", data.line, ErrEmptyResponse)
+	}
 	return entity.Data[0].EntityId, nil
+}
+
+// withoutQuery drops the request URL's query, which carries the screened party's attributes, from transport errors.
+func withoutQuery(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	redacted := "<unparseable URL>"
+	if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		parsed.Fragment = ""
+		redacted = parsed.String()
+	}
+	return &url.Error{Op: urlErr.Op, URL: redacted, Err: urlErr.Err}
 }
