@@ -348,12 +348,43 @@ func errorBody(code int) string {
 }
 
 func TestEndpointsCoverEveryServiceMethod(t *testing.T) {
-	seen := map[string]bool{}
-	for _, e := range endpoints {
-		assert.False(t, seen[e.name], "duplicate endpoint %s", e.name)
-		seen[e.name] = true
+	// Every exported method of every service client on client.Client must
+	// have an entry in endpoints, and every entry must name a real method, so
+	// a regeneration that adds, removes or renames an endpoint fails here.
+	generated := map[string]bool{}
+	rootType := reflect.TypeOf(client.Client{})
+	for i := 0; i < rootType.NumField(); i++ {
+		field := rootType.Field(i)
+		if field.PkgPath != "" || field.Type.Kind() != reflect.Ptr {
+			continue // unexported fields (baseURL, caller, header)
+		}
+		for j := 0; j < field.Type.NumMethod(); j++ {
+			generated[field.Name+"."+field.Type.Method(j).Name] = true
+		}
 	}
-	assert.Len(t, endpoints, 76)
+	require.NotEmpty(t, generated)
+
+	tested := map[string]bool{}
+	for _, e := range endpoints {
+		assert.False(t, tested[e.name], "duplicate endpoint %s", e.name)
+		tested[e.name] = true
+	}
+
+	var untested, unknown []string
+	for name := range generated {
+		if !tested[name] {
+			untested = append(untested, name)
+		}
+	}
+	for name := range tested {
+		if !generated[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	sort.Strings(untested)
+	sort.Strings(unknown)
+	assert.Empty(t, untested, "generated methods with no endpoints entry")
+	assert.Empty(t, unknown, "endpoints entries with no generated method")
 }
 
 func TestEndpoints_SendMethodPathAndHeaders(t *testing.T) {
