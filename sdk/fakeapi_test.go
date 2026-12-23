@@ -31,16 +31,14 @@ type recordedRequest struct {
 	Body   map[string]interface{}
 }
 
-// fakeAPI handlers never touch *testing.T; tests assert on recorded requests, so a request arriving after a test ends cannot panic.
 type fakeAPI struct {
 	srv *httptest.Server
 
 	mu       sync.Mutex
-	tokens   []reply // served in order for POST /oauth/token; the last one repeats
+	tokens   []reply
 	requests []recordedRequest
-	// A nil resolve or summary answers 404.
-	resolve func(q url.Values) reply
-	summary func(id string) reply
+	resolve  func(q url.Values) reply
+	summary  func(id string) reply
 }
 
 func newFakeAPI(t *testing.T, tokens ...reply) *fakeAPI {
@@ -106,7 +104,6 @@ func (f *fakeAPI) recorded(pathPrefix string) []recordedRequest {
 	return out
 }
 
-// fakeTimer reports each requested wait on waits and blocks the refresh loop until the test sends on fire.
 type fakeTimer struct {
 	waits chan time.Duration
 	fire  chan time.Time

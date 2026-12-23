@@ -1,4 +1,3 @@
-// Package clienttest tests the generated client's public API over httptest, outside generated/ so regeneration never overwrites it.
 package clienttest
 
 import (
@@ -28,7 +27,6 @@ type response struct {
 	header http.Header
 }
 
-// Handlers never call *testing.T; tests assert on requests() from their own goroutine, so stray late requests cannot panic.
 type server struct {
 	srv *httptest.Server
 
@@ -38,7 +36,6 @@ type server struct {
 	received chan struct{}
 }
 
-// respond receives the 1-based request number.
 func newServer(t *testing.T, respond func(requestNumber int, r observed) response) *server {
 	t.Helper()
 	s := &server{respond: respond, received: make(chan struct{}, 64)}

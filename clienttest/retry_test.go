@@ -107,7 +107,6 @@ func TestContext_CancelledBeforeRequestSendsNothing(t *testing.T) {
 }
 
 func TestContext_DeadlineWhileServerIsSlow(t *testing.T) {
-	// The handler waits on the request context, not a sleep, so closing the server never blocks.
 	block := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {
@@ -116,7 +115,7 @@ func TestContext_DeadlineWhileServerIsSlow(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(block) }) // runs before srv.Close
+	t.Cleanup(func() { close(block) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -131,7 +130,7 @@ func TestContext_CancelledDuringRetryBackoffStopsRetrying(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		<-srv.received // first attempt reached the server; cancel during backoff
+		<-srv.received
 		cancel()
 	}()
 

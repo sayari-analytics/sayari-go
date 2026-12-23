@@ -18,7 +18,6 @@ import (
 	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
-// endpoint pins a generated method's verb, path and typed-error statuses so a regeneration that changes any of them fails.
 type endpoint struct {
 	name       string
 	method     string
@@ -264,7 +263,6 @@ var endpoints = []endpoint{
 	}},
 }
 
-// typedErrors checks that err is the typed error the generated client documents for each status.
 var typedErrors = map[int]func(err error) (int, bool){
 	400: func(err error) (int, bool) {
 		var e *sayari.BadRequest
@@ -338,8 +336,7 @@ var typedErrors = map[int]func(err error) (int, bool){
 	},
 }
 
-// retried reports whether the generated retrier retries this status.
-func retried(code int) bool {
+func retrierRetries(code int) bool {
 	return code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code >= 500
 }
 
@@ -349,13 +346,12 @@ func errorBody(code int) string {
 }
 
 func TestEndpointsCoverEveryServiceMethod(t *testing.T) {
-	// A regeneration that adds, removes or renames a service method must fail until endpoints is updated.
 	generated := map[string]bool{}
 	rootType := reflect.TypeOf(client.Client{})
 	for i := 0; i < rootType.NumField(); i++ {
 		field := rootType.Field(i)
 		if field.PkgPath != "" || field.Type.Kind() != reflect.Ptr {
-			continue // unexported fields (baseURL, caller, header)
+			continue
 		}
 		for j := 0; j < field.Type.NumMethod(); j++ {
 			generated[field.Name+"."+field.Type.Method(j).Name] = true
@@ -395,7 +391,7 @@ func TestEndpoints_SendMethodPathAndHeaders(t *testing.T) {
 
 			resp, err := e.call(context.Background(), c)
 			require.NoError(t, err)
-			if resp != nil { // nil only for methods that return just an error
+			if resp != nil {
 				v := reflect.ValueOf(resp)
 				if v.Kind() == reflect.Ptr {
 					assert.False(t, v.IsNil(), "a 200 with a JSON body must decode into a response")
@@ -422,8 +418,8 @@ func TestEndpoints_MapDocumentedStatusesToTypedErrors(t *testing.T) {
 		e := e
 		for _, code := range e.errorCodes {
 			code := code
-			if retried(code) {
-				continue // covered (more slowly) by TestEndpoints_RetriedStatusesSurfaceTypedErrors
+			if retrierRetries(code) {
+				continue
 			}
 			t.Run(e.name+"/"+http.StatusText(code), func(t *testing.T) {
 				srv := newServer(t, always(code, errorBody(code)))
@@ -447,7 +443,7 @@ func TestEndpoints_RetriedStatusesSurfaceTypedErrors(t *testing.T) {
 		e := e
 		for _, code := range e.errorCodes {
 			code := code
-			if !retried(code) {
+			if !retrierRetries(code) {
 				continue
 			}
 			t.Run(e.name+"/"+http.StatusText(code), func(t *testing.T) {

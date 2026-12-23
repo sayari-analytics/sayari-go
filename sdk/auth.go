@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	refreshLeadTime = time.Hour
-	// minRefreshDelay stops a server returning a very short expiry from causing a tight refresh loop.
+	refreshLeadTime     = time.Hour
 	minRefreshDelay     = 10 * time.Second
 	refreshRetryDelay   = time.Minute
 	tokenRequestTimeout = 30 * time.Second
@@ -37,11 +36,9 @@ type Connection struct {
 
 	tokens       *tokenStore
 	tokenTimeout time.Duration
-	// after is time.After in production; tests replace it to drive token refreshes.
-	after func(time.Duration) <-chan time.Time
+	after        func(time.Duration) <-chan time.Time
 }
 
-// tokenStore lets a refresh swap the bearer token in place, so the generated clients keep their base URL and headers.
 type tokenStore struct {
 	mu    sync.RWMutex
 	token string
@@ -73,7 +70,6 @@ func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
 	return a.base.Do(authed)
 }
 
-// ReplayRefusedError reports a retry the SDK declined to send because the server may already have applied the first attempt.
 type ReplayRefusedError struct {
 	Method         string
 	Path           string
@@ -111,7 +107,6 @@ func replaySafe(req *http.Request, previousStatus int) bool {
 	return false
 }
 
-// sentBody replaces a sent request's body so a later attempt with the same *http.Request knows the previous outcome.
 type sentBody struct {
 	status int
 }
@@ -216,7 +211,6 @@ func getToken(id, secret, baseURL string, timeout time.Duration) (*sayari.AuthRe
 	return tokenResponse, nil
 }
 
-// Tokens living under two refresh lead times are refreshed half way to expiry instead of one lead time before it.
 func refreshDelay(expiresIn int) time.Duration {
 	lifetime := time.Duration(expiresIn) * time.Second
 	delay := lifetime - refreshLeadTime
@@ -229,7 +223,6 @@ func refreshDelay(expiresIn int) time.Duration {
 	return delay
 }
 
-// A failed refresh is retried rather than fatal because the current token normally stays valid for refreshLeadTime longer.
 func (c *Connection) maintainToken(expiresIn int) {
 	wait := refreshDelay(expiresIn)
 	for {

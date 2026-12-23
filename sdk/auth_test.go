@@ -93,7 +93,7 @@ func TestConnectTo_TokenEndpointErrors(t *testing.T) {
 		{
 			name:      "500 is retried, then surfaces as InternalServerError",
 			reply:     reply{status: http.StatusInternalServerError, body: `{"status":500,"message":["boom"],"success":false}`},
-			wantCalls: 2, // the generated retrier's default attempt count
+			wantCalls: 2,
 			check: func(t *testing.T, err error) {
 				var internal *sayari.InternalServerError
 				require.ErrorAs(t, err, &internal)
@@ -193,7 +193,6 @@ func TestMaintainToken_RefreshesTokenKeepingBaseURLAndHeaders(t *testing.T) {
 	assert.Equal(t, time.Hour, timer.nextWait(t), "a 2h token is refreshed one hour before expiry")
 
 	timer.fire <- time.Now()
-	// The loop asks for its next wait only after storing the new token.
 	assert.Equal(t, 23*time.Hour, timer.nextWait(t))
 	assert.Equal(t, "token-2", conn.tokens.current())
 
@@ -329,7 +328,6 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestConnect_TargetsProduction(t *testing.T) {
-	// Connect uses http.DefaultClient, so swapping its transport proves the target without contacting the real API.
 	var requestedURLs []string
 	orig := http.DefaultClient.Transport
 	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {

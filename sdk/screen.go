@@ -43,7 +43,6 @@ var attributeFieldsMap = map[string]string{
 
 var ErrMissingHeader = errors.New("csv has no header row")
 
-// csvRow carries its line number so failures are located without logging sensitive screened-party data.
 type csvRow struct {
 	line   int
 	fields []string
@@ -96,7 +95,6 @@ func sendErr(ctx context.Context, errChan chan<- error, err error) {
 	}
 }
 
-// ScreenCSVEntities returns entities with risks, entities without, and unresolvable rows; any other error aborts the whole screen.
 func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*sayari.EntitySummaryResponse, []*sayari.EntitySummaryResponse, [][]string, error) {
 	var riskyEntities []*sayari.EntitySummaryResponse
 	var nonRiskyEntities []*sayari.EntitySummaryResponse
@@ -108,13 +106,11 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 		return nil, nil, nil, err
 	}
 
-	// Mapped before any worker starts so the map is never written concurrently.
 	attributeColMap := make(map[string][]int)
 	if err := mapCSV(header, attributeColMap); err != nil {
 		return nil, nil, nil, err
 	}
 
-	// Cancelling on return stops the feeder and workers if we bail out early.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -166,7 +162,6 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 		case err := <-errChan:
 			return nil, nil, nil, err
 		case <-done:
-			// A worker may have stopped because the caller's ctx was cancelled.
 			if err := ctx.Err(); err != nil {
 				return nil, nil, nil, err
 			}
@@ -229,11 +224,10 @@ func mapCSV(row []string, attributeColMap map[string][]int) error {
 	return nil
 }
 
-// InvalidCellError omits the cell's value because rows hold screened-party data that must not end up in logs.
 type InvalidCellError struct {
-	Line   int    // 1-based line in the CSV file
-	Column int    // 1-based column in the CSV file
-	Field  string // resolution field of the column, e.g. "country"
+	Line   int
+	Column int
+	Field  string
 }
 
 func isStrongOrWeakIdentifierType(value string) bool {
@@ -331,7 +325,6 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 	return entity.Data[0].EntityId, nil
 }
 
-// withoutQuery drops the request URL's query, which carries the screened party's attributes, from transport errors.
 func withoutQuery(err error) error {
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) {

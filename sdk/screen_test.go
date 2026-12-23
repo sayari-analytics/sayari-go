@@ -81,7 +81,6 @@ func TestScreenCSVEntities_ClassifiesRiskyNonRiskyAndUnresolved(t *testing.T) {
 	assert.Empty(t, clean[0].Risk)
 	assert.Equal(t, [][]string{{"Nobody", "3 Nowhere", "USA", "person"}}, unresolved)
 
-	// Every data row is resolved with its attributes; the header row is not.
 	resolves := api.recorded("/v1/resolution")
 	require.Len(t, resolves, 3)
 	assert.Equal(t, url.Values{
@@ -92,7 +91,6 @@ func TestScreenCSVEntities_ClassifiesRiskyNonRiskyAndUnresolved(t *testing.T) {
 	}, resolves[0].Query)
 	assert.Equal(t, "tok", resolves[0].Header.Get("Authorization"))
 
-	// Summaries are fetched only for resolved rows.
 	summaries := api.recorded("/v1/entity_summary/")
 	require.Len(t, summaries, 2)
 	assert.Equal(t, "/v1/entity_summary/ent-risky", summaries[0].Path)
@@ -105,7 +103,6 @@ func TestScreenCSVEntities_MapsEveryResolutionColumn(t *testing.T) {
 	api.summary = func(id string) reply { return summaryFor(id, false) }
 	conn, _ := connectFake(t, api)
 
-	// Header names are case- and space-insensitive; repeated columns contribute values in column order.
 	path := writeCSV(t, "NAME,Address,Address,Date Of Birth,Contact,Identifier,Identifier\n"+
 		"Jane Doe,1 Main St,Springfield,1970-01-01,jane@example.com,USA_AK_ENTITY_NO,arg_igj_number\n")
 
@@ -121,7 +118,6 @@ func TestScreenCSVEntities_MapsEveryResolutionColumn(t *testing.T) {
 	assert.Equal(t, []string{"1 Main St", "Springfield"}, q["address"])
 	assert.Equal(t, []string{"1970-01-01"}, q["date_of_birth"])
 	assert.Equal(t, []string{"jane@example.com"}, q["contact"])
-	// A strong identifier type and a weak one are both sent as identifiers.
 	assert.Equal(t, []string{"usa_ak_entity_no", "arg_igj_number"}, q["identifier"])
 }
 
@@ -164,7 +160,7 @@ func TestResolveEntity_IdentifierTypes(t *testing.T) {
 func TestScreenCSVEntities_InputErrors(t *testing.T) {
 	tests := []struct {
 		name    string
-		csv     *string // nil means the file does not exist
+		csv     *string
 		wantErr func(t *testing.T, err error)
 	}{
 		{
@@ -346,7 +342,6 @@ func TestScreenCSVEntities_CancelledContext(t *testing.T) {
 }
 
 func TestScreenCSVEntities_ReturnsEveryResult(t *testing.T) {
-	// Guards against dropping a result still in flight when the workers finish.
 	const rows = 40
 	api := newFakeAPI(t, tokenReply("tok", 86400))
 	api.resolve = func(q url.Values) reply {
@@ -409,7 +404,6 @@ func captureLog(t *testing.T) *bytes.Buffer {
 }
 
 func TestScreenCSVEntities_LogsAndErrorsCarryNoCellValues(t *testing.T) {
-	// Callers commonly log returned errors, so errors must locate failures by line, column or entity ID like logs do.
 	sensitive := []string{"Jane Q Sensitive", "42 Private Lane", "jane@secret.example", "1961-07-04", "P1234567", "Atlantis", "spaceship"}
 	assertClean := func(t *testing.T, texts ...string) {
 		t.Helper()

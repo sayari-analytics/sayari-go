@@ -29,7 +29,6 @@ var (
 	liveSkip string
 )
 
-// requireLive skips without credentials so the mocked tests always run, but fails when credentials exist and connecting fails.
 func requireLive(t *testing.T) {
 	t.Helper()
 	liveOnce.Do(func() {
