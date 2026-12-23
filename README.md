@@ -1,3 +1,7 @@
+[![CI](https://github.com/sayari-analytics/sayari-go/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/sayari-analytics/sayari-go/actions/workflows/ci.yaml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/sayari-analytics/sayari-go.svg)](https://pkg.go.dev/github.com/sayari-analytics/sayari-go)
+[![Go version](https://img.shields.io/github/go-mod/go-version/sayari-analytics/sayari-go)](https://github.com/sayari-analytics/sayari-go/blob/main/go.mod)
+
 A Golang SDK for interacting with the Sayari graph API.
 
 ## Go Installation Guide
