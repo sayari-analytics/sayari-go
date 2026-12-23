@@ -1,9 +1,11 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -335,4 +337,55 @@ func TestMapCSV(t *testing.T) {
 
 	err := mapCSV([]string{"Name", "Email"}, map[string][]int{})
 	assert.EqualError(t, err, "column 'email' does not match to resolution field")
+}
+
+// captureLog redirects the standard logger for the duration of the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	return &buf
+}
+
+func TestScreenCSVEntities_LogsNoRowContents(t *testing.T) {
+	// Screened-party data is sensitive: failures are logged by CSV line or
+	// column index only, never by cell value.
+	sensitive := []string{"Jane Q Sensitive", "42 Private Lane", "jane@secret.example", "1961-07-04", "bogus_identifier"}
+
+	t.Run("entity summary failure", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply { return resolvedTo("ent-7") }
+		api.summary = func(string) reply {
+			return reply{status: http.StatusNotFound, body: `{"status":404,"message":["entity not found"],"success":false}`}
+		}
+		conn, _ := connectFake(t, api)
+		logs := captureLog(t)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t,
+			"Name,Address,Contact,Date of Birth\n"+strings.Join(sensitive[:4], ",")+"\n"))
+		require.Error(t, err)
+		out := logs.String()
+		assert.Contains(t, out, "CSV line 2")
+		assert.Contains(t, out, "ent-7")
+		for _, v := range sensitive {
+			assert.NotContains(t, out, v)
+		}
+	})
+
+	t.Run("invalid identifier type", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		conn, _ := connectFake(t, api)
+		logs := captureLog(t)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t,
+			"Name,Identifier\n"+sensitive[0]+","+sensitive[4]+"\n"))
+		require.Error(t, err)
+		out := logs.String()
+		assert.Contains(t, out, "identifier column 1")
+		for _, v := range sensitive {
+			assert.NotContains(t, out, v)
+		}
+	})
 }
