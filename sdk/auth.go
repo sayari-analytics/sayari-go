@@ -40,6 +40,8 @@ type Connection struct {
 }
 
 type tokenStore struct {
+	initial string
+
 	mu    sync.RWMutex
 	token string
 }
@@ -62,7 +64,8 @@ type authorizer struct {
 }
 
 func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
-	if req.Header.Get("Authorization") != "" {
+	// The connect-time token sits in the client headers for bare option.WithHTTPClient requests, so only a different value is explicit.
+	if header := req.Header.Get("Authorization"); header != "" && header != a.tokens.initial {
 		return a.base.Do(req)
 	}
 	authed := req.Clone(req.Context())
@@ -171,10 +174,11 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 		return nil, err
 	}
 
-	tokens := &tokenStore{token: tokenResponse.AccessToken}
+	tokens := &tokenStore{initial: tokenResponse.AccessToken, token: tokenResponse.AccessToken}
 	connection := &Connection{
 		Client: client.NewClient(
 			option.WithHTTPHeader(map[string][]string{
+				"Authorization":      {tokenResponse.AccessToken},
 				"X-Fern-Language":    {"Go"},
 				"X-Fern-SDK-Version": {"0.0.1"},
 			}),
