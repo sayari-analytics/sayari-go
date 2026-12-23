@@ -323,6 +323,41 @@ func TestConnection_WithHTTPClientKeepsLiveToken(t *testing.T) {
 	assert.Equal(t, "token-2", reqs[1].Header.Get("Authorization"))
 }
 
+func TestConnection_BareWithHTTPClientSendsConnectionToken(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400), tokenReply("token-2", 86400))
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
+	conn, timer := connectFake(t, api)
+	custom := &countingClient{}
+	cachedEntity := conn.Entity
+
+	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1", option.WithHTTPClient(custom))
+	require.NoError(t, err)
+	_, err = conn.Entity.EntitySummary(context.Background(), "ent-1",
+		option.WithHTTPClient(custom), option.WithHTTPHeader(http.Header{"Authorization": {"other-identity"}}))
+	require.NoError(t, err)
+
+	timer.nextWait(t)
+	timer.fire <- time.Now()
+	timer.nextWait(t)
+
+	_, err = conn.Entity.EntitySummary(context.Background(), "ent-1", option.WithHTTPClient(custom))
+	require.NoError(t, err)
+	_, err = conn.Entity.EntitySummary(context.Background(), "ent-1")
+	require.NoError(t, err)
+	_, err = cachedEntity.EntitySummary(context.Background(), "ent-1")
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(3), atomic.LoadInt32(&custom.calls), "the caller's transport must send the request")
+	reqs := api.recorded("/v1/entity_summary/")
+	require.Len(t, reqs, 5)
+	assert.Equal(t, "token-1", reqs[0].Header.Get("Authorization"))
+	assert.Equal(t, "other-identity", reqs[1].Header.Get("Authorization"))
+	assert.Equal(t, "token-2", reqs[2].Header.Get("Authorization"), "a bare request-scoped client follows the refresh")
+	assert.Equal(t, "token-2", reqs[3].Header.Get("Authorization"), "the connection's own transport sends the refreshed token")
+	assert.Equal(t, "token-2", reqs[4].Header.Get("Authorization"), "a sub-client cached before the refresh sends the refreshed token")
+	assert.Equal(t, "Go", reqs[2].Header.Get("X-Fern-Language"))
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
