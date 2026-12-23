@@ -1,0 +1,338 @@
+package sdk
+
+import (
+	"context"
+	"encoding/csv"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	sayari "github.com/sayari-analytics/sayari-go/generated/go"
+)
+
+// writeCSV writes content to a temp file and returns its path.
+func writeCSV(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "entities.csv")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	return path
+}
+
+func resolvedTo(entityID string) reply {
+	return okJSON(fmt.Sprintf(`{"fields":{},"data":[{"entity_id":%q,"label":"x","profile":"corporate","score":90,"type":"company"}]}`, entityID))
+}
+
+func summaryFor(entityID string, risky bool) reply {
+	risk := `{}`
+	if risky {
+		risk = `{"sanctioned":{"value":true,"metadata":{},"level":"critical"}}`
+	}
+	return okJSON(fmt.Sprintf(`{"id":%q,"label":"label-%s","degree":1,"closed":false,"entity_url":"/v1/entity/%s","pep":false,"psa_count":0,"sanctioned":%t,"type":"company","identifiers":[],"countries":[],"addresses":[],"relationship_count":{},"risk":%s}`,
+		entityID, entityID, entityID, risky, risk))
+}
+
+func ids(summaries []*sayari.EntitySummaryResponse) []string {
+	out := make([]string, 0, len(summaries))
+	for _, s := range summaries {
+		out = append(out, s.Id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestScreenCSVEntities_ClassifiesRiskyNonRiskyAndUnresolved(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("tok", 86400))
+	api.resolve = func(q url.Values) reply {
+		switch q.Get("name") {
+		case "Risky Co":
+			return resolvedTo("ent-risky")
+		case "Clean Co":
+			return resolvedTo("ent-clean")
+		default:
+			return okJSON(`{"fields":{},"data":[]}`)
+		}
+	}
+	api.summary = func(id string) reply { return summaryFor(id, id == "ent-risky") }
+	conn, _ := connectFake(t, api)
+
+	path := writeCSV(t, "Name,Address,Country,Type\n"+
+		"Risky Co,1 Bad St,RUS,company\n"+
+		"Clean Co,2 Good St,CAN,company\n"+
+		"Nobody,3 Nowhere,USA,person\n")
+
+	risky, clean, unresolved, err := conn.ScreenCSVEntities(context.Background(), path)
+	require.NoError(t, err)
+
+	require.Len(t, risky, 1)
+	assert.Equal(t, "ent-risky", risky[0].Id)
+	assert.Contains(t, risky[0].Risk, sayari.RiskSanctioned)
+	require.Len(t, clean, 1)
+	assert.Equal(t, "ent-clean", clean[0].Id)
+	assert.Empty(t, clean[0].Risk)
+	assert.Equal(t, [][]string{{"Nobody", "3 Nowhere", "USA", "person"}}, unresolved)
+
+	// Every data row is resolved with its attributes; the header row is not.
+	resolves := api.recorded("/v1/resolution")
+	require.Len(t, resolves, 3)
+	assert.Equal(t, url.Values{
+		"name":    {"Risky Co"},
+		"address": {"1 Bad St"},
+		"country": {"RUS"},
+		"type":    {"company"},
+	}, resolves[0].Query)
+	assert.Equal(t, "tok", resolves[0].Header.Get("Authorization"))
+
+	// Summaries are fetched only for resolved rows.
+	summaries := api.recorded("/v1/entity_summary/")
+	require.Len(t, summaries, 2)
+	assert.Equal(t, "/v1/entity_summary/ent-risky", summaries[0].Path)
+	assert.Equal(t, "/v1/entity_summary/ent-clean", summaries[1].Path)
+}
+
+func TestScreenCSVEntities_MapsEveryResolutionColumn(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("tok", 86400))
+	api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+	api.summary = func(id string) reply { return summaryFor(id, false) }
+	conn, _ := connectFake(t, api)
+
+	// Header names are case- and space-insensitive, and repeated columns
+	// contribute multiple values in column order.
+	path := writeCSV(t, "NAME,Address,Address,Date Of Birth,Contact,Identifier,Identifier\n"+
+		"Jane Doe,1 Main St,Springfield,1970-01-01,jane@example.com,USA_AK_ENTITY_NO,arg_igj_number\n")
+
+	_, clean, unresolved, err := conn.ScreenCSVEntities(context.Background(), path)
+	require.NoError(t, err)
+	require.Len(t, clean, 1)
+	assert.Empty(t, unresolved)
+
+	resolves := api.recorded("/v1/resolution")
+	require.Len(t, resolves, 1)
+	q := resolves[0].Query
+	assert.Equal(t, []string{"Jane Doe"}, q["name"])
+	assert.Equal(t, []string{"1 Main St", "Springfield"}, q["address"])
+	assert.Equal(t, []string{"1970-01-01"}, q["date_of_birth"])
+	assert.Equal(t, []string{"jane@example.com"}, q["contact"])
+	// A strong identifier type and a weak one are both sent as identifiers.
+	assert.Equal(t, []string{"usa_ak_entity_no", "arg_igj_number"}, q["identifier"])
+}
+
+func TestResolveEntity_IdentifierTypes(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("tok", 86400))
+	api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+	conn, _ := connectFake(t, api)
+	colMap := map[string][]int{identifier: {0}}
+
+	t.Run("strong identifier type", func(t *testing.T) {
+		before := len(api.recorded("/v1/resolution"))
+		id, err := resolveEntity(context.Background(), conn, colMap, []string{"usa_ak_entity_no"})
+		require.NoError(t, err)
+		assert.Equal(t, "ent-1", id)
+		reqs := api.recorded("/v1/resolution")
+		require.Len(t, reqs, before+1)
+		assert.Equal(t, []string{"usa_ak_entity_no"}, reqs[before].Query["identifier"])
+	})
+
+	t.Run("weak identifier type", func(t *testing.T) {
+		before := len(api.recorded("/v1/resolution"))
+		_, err := resolveEntity(context.Background(), conn, colMap, []string{"ARG_IGJ_NUMBER"})
+		require.NoError(t, err)
+		reqs := api.recorded("/v1/resolution")
+		require.Len(t, reqs, before+1)
+		assert.Equal(t, []string{"arg_igj_number"}, reqs[before].Query["identifier"])
+	})
+
+	t.Run("unknown identifier type is rejected before calling the API", func(t *testing.T) {
+		before := len(api.recorded("/v1/resolution"))
+		_, err := resolveEntity(context.Background(), conn, colMap, []string{"not_an_identifier"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "'not_an_identifier' is not a valid strong or weak identifier type")
+		assert.Len(t, api.recorded("/v1/resolution"), before)
+	})
+}
+
+func TestScreenCSVEntities_InputErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		csv     *string // nil means the file does not exist
+		wantErr func(t *testing.T, err error)
+	}{
+		{
+			name: "missing file",
+			csv:  nil,
+			wantErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			},
+		},
+		{
+			name: "empty file has no header",
+			csv:  strPtr(""),
+			wantErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, ErrMissingHeader)
+			},
+		},
+		{
+			name: "ragged rows are malformed CSV",
+			csv:  strPtr("Name,Country\nAcme\n"),
+			wantErr: func(t *testing.T, err error) {
+				var parseErr *csv.ParseError
+				assert.ErrorAs(t, err, &parseErr)
+			},
+		},
+		{
+			name: "unknown header column",
+			csv:  strPtr("Name,Favourite Colour\nAcme,blue\n"),
+			wantErr: func(t *testing.T, err error) {
+				assert.EqualError(t, err, "column 'favouritecolour' does not match to resolution field")
+			},
+		},
+		{
+			name: "invalid country",
+			csv:  strPtr("Name,Country\nAcme,Atlantis\n"),
+			wantErr: func(t *testing.T, err error) {
+				assert.EqualError(t, err, "Atlantis is not a valid api.Country")
+			},
+		},
+		{
+			name: "invalid entity type",
+			csv:  strPtr("Name,Type\nAcme,spaceship\n"),
+			wantErr: func(t *testing.T, err error) {
+				assert.EqualError(t, err, "spaceship is not a valid api.Entities")
+			},
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, tokenReply("tok", 86400))
+			api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+			api.summary = func(id string) reply { return summaryFor(id, false) }
+			conn, _ := connectFake(t, api)
+
+			path := filepath.Join(t.TempDir(), "missing.csv")
+			if tc.csv != nil {
+				path = writeCSV(t, *tc.csv)
+			}
+			risky, clean, unresolved, err := conn.ScreenCSVEntities(context.Background(), path)
+			require.Error(t, err)
+			tc.wantErr(t, err)
+			assert.Nil(t, risky)
+			assert.Nil(t, clean)
+			assert.Nil(t, unresolved)
+			assert.Empty(t, api.recorded("/v1/"), "no API call should be made for invalid input")
+		})
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+func TestScreenCSVEntities_APIErrorsAbortTheScreen(t *testing.T) {
+	t.Run("resolution 401", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply {
+			return reply{status: http.StatusUnauthorized, body: `{"status":401,"message":["expired"],"success":false}`}
+		}
+		conn, _ := connectFake(t, api)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, "Name\nA\nB\nC\n"))
+		var unauthorized *sayari.Unauthorized
+		require.ErrorAs(t, err, &unauthorized)
+		assert.Equal(t, http.StatusUnauthorized, unauthorized.StatusCode)
+		assert.Len(t, api.recorded("/v1/resolution"), 1, "the screen must stop at the first hard error")
+	})
+
+	t.Run("entity summary 404 without a name column", func(t *testing.T) {
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply { return resolvedTo("ent-gone") }
+		api.summary = func(string) reply {
+			return reply{status: http.StatusNotFound, body: `{"status":404,"message":["entity not found"],"success":false}`}
+		}
+		conn, _ := connectFake(t, api)
+
+		_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, "Address\n1 Main St\n2 Main St\n"))
+		var notFound *sayari.NotFound
+		require.ErrorAs(t, err, &notFound)
+		assert.Equal(t, http.StatusNotFound, notFound.StatusCode)
+		require.NotNil(t, notFound.Body)
+		assert.Equal(t, []string{"entity not found"}, notFound.Body.Message)
+		assert.Len(t, api.recorded("/v1/entity_summary/"), 1)
+	})
+}
+
+func TestScreenCSVEntities_CancelledContext(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("tok", 86400))
+	api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+	api.summary = func(id string) reply { return summaryFor(id, false) }
+	conn, _ := connectFake(t, api)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	risky, clean, unresolved, err := conn.ScreenCSVEntities(ctx, writeCSV(t, "Name\nA\nB\n"))
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, risky)
+	assert.Nil(t, clean)
+	assert.Nil(t, unresolved)
+	assert.Empty(t, api.recorded("/v1/"), "a cancelled screen must not call the API")
+}
+
+func TestScreenCSVEntities_ReturnsEveryResult(t *testing.T) {
+	// Guards against results being dropped when the workers finish while a
+	// result is still in flight.
+	const rows = 40
+	api := newFakeAPI(t, tokenReply("tok", 86400))
+	api.resolve = func(q url.Values) reply {
+		name := q.Get("name")
+		if strings.HasPrefix(name, "unresolved") {
+			return okJSON(`{"fields":{},"data":[]}`)
+		}
+		return resolvedTo("ent-" + name)
+	}
+	api.summary = func(id string) reply { return summaryFor(id, strings.HasPrefix(id, "ent-risky")) }
+	conn, _ := connectFake(t, api)
+
+	var b strings.Builder
+	b.WriteString("Name\n")
+	var wantRisky, wantClean []string
+	var wantUnresolved [][]string
+	for i := 0; i < rows; i++ {
+		var name string
+		switch i % 3 {
+		case 0:
+			name = fmt.Sprintf("risky%02d", i)
+			wantRisky = append(wantRisky, "ent-"+name)
+		case 1:
+			name = fmt.Sprintf("clean%02d", i)
+			wantClean = append(wantClean, "ent-"+name)
+		default:
+			name = fmt.Sprintf("unresolved%02d", i)
+			wantUnresolved = append(wantUnresolved, []string{name})
+		}
+		b.WriteString(name + "\n")
+	}
+
+	risky, clean, unresolved, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t, b.String()))
+	require.NoError(t, err)
+	assert.Equal(t, wantRisky, ids(risky))
+	assert.Equal(t, wantClean, ids(clean))
+	assert.Equal(t, wantUnresolved, unresolved)
+}
+
+func TestMapCSV(t *testing.T) {
+	colMap := map[string][]int{}
+	require.NoError(t, mapCSV([]string{"Name", " Country ", "name", "Date of Birth"}, colMap))
+	assert.Equal(t, map[string][]int{
+		name:        {0, 2},
+		country:     {1},
+		dateOfBirth: {3},
+	}, colMap)
+
+	err := mapCSV([]string{"Name", "Email"}, map[string][]int{})
+	assert.EqualError(t, err, "column 'email' does not match to resolution field")
+}

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 
 	sayari "github.com/sayari-analytics/sayari-go/generated/go"
+	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
 var ErrNoMatchFound = errors.New("no match found for this entity")
@@ -36,33 +38,59 @@ var attributeFieldsMap = map[string]string{
 	entityType:  "Must be from the enum set",
 }
 
-func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]int, csvDataChan chan []string,
-	summaryChan chan sayari.EntitySummaryResponse, unresolvedChan chan []string, wg *sync.WaitGroup, errChan chan error) {
+// ErrMissingHeader is returned when the CSV to screen has no header row.
+var ErrMissingHeader = errors.New("csv has no header row")
+
+// screenCSV resolves and summarizes each row received on csvDataChan. It stops
+// early, reporting on errChan, on the first error other than ErrNoMatchFound,
+// and abandons any pending send once ctx is cancelled.
+func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]int, csvDataChan <-chan []string,
+	summaryChan chan<- sayari.EntitySummaryResponse, unresolvedChan chan<- []string, wg *sync.WaitGroup, errChan chan<- error) {
+	defer wg.Done()
 	for row := range csvDataChan {
 		// Attempt to resolve each entity
 		entityID, err := resolveEntity(ctx, c, attributeColMap, row)
 		if err != nil {
-			// return if we have an error more serious than being unable to resolve
-			if err != ErrNoMatchFound {
-				errChan <- err
+			// stop if we have an error more serious than being unable to resolve
+			if !errors.Is(err, ErrNoMatchFound) {
+				sendErr(ctx, errChan, err)
 				return
 			}
 			// track unresolved rows
-			unresolvedChan <- row
+			select {
+			case unresolvedChan <- row:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		// Get risks
 		entitySummary, err := c.Entity.EntitySummary(ctx, entityID)
 		if err != nil {
-			log.Printf("Error fetching entity '%v' ID '%v'", row[attributeColMap[name][0]], entityID)
-			errChan <- err
+			log.Printf("Error fetching entity summary for row %q, entity ID '%v'", row, entityID)
+			sendErr(ctx, errChan, err)
 			return
 		}
-		summaryChan <- *entitySummary
+		select {
+		case summaryChan <- *entitySummary:
+		case <-ctx.Done():
+			return
+		}
 	}
-	wg.Done()
 }
 
+func sendErr(ctx context.Context, errChan chan<- error, err error) {
+	select {
+	case errChan <- err:
+	case <-ctx.Done():
+	}
+}
+
+// ScreenCSVEntities resolves every row of the CSV at csvPath to an entity and
+// fetches its summary. It returns the entities with risks, those without, and
+// the rows that could not be resolved. The first row must be a header whose
+// columns are all resolution fields (see attributeFieldsMap). Any error other
+// than an unresolvable row aborts the whole screen.
 func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*sayari.EntitySummaryResponse, []*sayari.EntitySummaryResponse, [][]string, error) {
 	var riskyEntities []*sayari.EntitySummaryResponse
 	var nonRiskyEntities []*sayari.EntitySummaryResponse
@@ -73,16 +101,28 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if len(rows) == 0 {
+		return nil, nil, nil, ErrMissingHeader
+	}
 
-	// create a map of the columns to be able to look up which contains which attribute
+	// Use the header row to map which columns contain which attribute. This
+	// is done before any worker starts so the map is never written concurrently.
 	attributeColMap := make(map[string][]int)
+	if err := mapCSV(rows[0], attributeColMap); err != nil {
+		return nil, nil, nil, err
+	}
 
-	// create channels to handle this work concurrently
+	// Cancelling on return stops the feeder and workers if we bail out early.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Results are unbuffered so that every result has been received by the
+	// time the workers finish, and "done" cannot overtake a pending result.
 	// concurrency reduced from 3 -> 1 to cope with rate limiting
 	numWorkers := 1
-	csvDataChan := make(chan []string, numWorkers)
-	summaryChan := make(chan sayari.EntitySummaryResponse, numWorkers)
-	unresolvedChan := make(chan []string, numWorkers)
+	csvDataChan := make(chan []string)
+	summaryChan := make(chan sayari.EntitySummaryResponse)
+	unresolvedChan := make(chan []string)
 	errChan := make(chan error)
 	var wg = sync.WaitGroup{}
 
@@ -92,29 +132,23 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 		go screenCSV(ctx, c, attributeColMap, csvDataChan, summaryChan, unresolvedChan, &wg, errChan)
 	}
 
-	// send data to workers
+	// send data rows to workers
 	go func() {
-		for i, row := range rows {
-			// Use the first row to map the columns
-			if i == 0 {
-				err = mapCSV(row, attributeColMap)
-				if err != nil {
-					errChan <- err
-				}
-				continue
+		defer close(csvDataChan)
+		for _, row := range rows[1:] {
+			select {
+			case csvDataChan <- row:
+			case <-ctx.Done():
+				return
 			}
-
-			// Send row to workers
-			csvDataChan <- row
 		}
-		close(csvDataChan)
 	}()
 
 	// signal when all the workers are done
-	done := make(chan bool)
+	done := make(chan struct{})
 	go func() {
 		wg.Wait()
-		done <- true
+		close(done)
 	}()
 
 	// read results off the channels and return when done
@@ -128,9 +162,13 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 			}
 		case unresolvedRow := <-unresolvedChan:
 			unresolved = append(unresolved, unresolvedRow)
-		case err = <-errChan:
+		case err := <-errChan:
 			return nil, nil, nil, err
 		case <-done:
+			// A worker may have stopped because the caller's ctx was cancelled.
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			return riskyEntities, nonRiskyEntities, unresolved, nil
 		}
 	}
@@ -179,28 +217,22 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 		}
 	}
 
+	// The generated query encoder cannot serialize the BothIdentifierTypes
+	// union (it has no url-tagged fields), so Resolution.Identifier would be
+	// silently dropped. Validate each identifier type here and send it as an
+	// explicit "identifier" query parameter instead.
+	identifiers := url.Values{}
 	if colNums, ok := attributeColMap[identifier]; ok {
 		for _, colNum := range colNums {
-			var bothIdentifier *sayari.BothIdentifierTypes
 			providedIdentifier := strings.ToLower(row[colNum])
-			// attempt to get Identifier
-			thisIdentifier, err := sayari.NewIdentifierTypeFromString(providedIdentifier)
-			if err != nil {
-				bothIdentifier = sayari.NewBothIdentifierTypesFromIdentifierType(thisIdentifier)
+			// accept a strong identifier type, falling back to a weak one
+			if _, err := sayari.NewIdentifierTypeFromString(providedIdentifier); err != nil {
+				if _, err := sayari.NewWeakIdentifierTypeFromString(providedIdentifier); err != nil {
+					log.Printf("Failed to resolve entity. '%v' is not a valid strong or weak identifier type.", row[colNum])
+					return "", fmt.Errorf("'%v' is not a valid strong or weak identifier type", row[colNum])
+				}
 			}
-
-			// if that didn't work, attempt to get weak identifier
-			thisWeakIdentifier, err := sayari.NewWeakIdentifierTypeFromString(providedIdentifier)
-			if err != nil {
-				bothIdentifier = sayari.NewBothIdentifierTypesFromWeakIdentifierType(thisWeakIdentifier)
-			}
-
-			if bothIdentifier == nil {
-				log.Printf("Failed to resolve entity. '%v' is not a valid strong or weak identifier type.", row[colNum])
-				return "", fmt.Errorf("'%v' is not a valid strong or weak identifier type", row[colNum])
-			}
-
-			entityInfo.Identifier = append(entityInfo.Identifier, bothIdentifier)
+			identifiers.Add(identifier, providedIdentifier)
 		}
 	}
 
@@ -242,7 +274,11 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 		}
 	}
 
-	entity, err := c.Resolution.Resolution(ctx, &entityInfo)
+	var opts []option.RequestOption
+	if len(identifiers) > 0 {
+		opts = append(opts, option.WithQueryParameters(identifiers))
+	}
+	entity, err := c.Resolution.Resolution(ctx, &entityInfo, opts...)
 	if err != nil {
 		return "", err
 	}
