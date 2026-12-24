@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -570,4 +571,106 @@ func TestScreenCSVEntities_LogsAndErrorsCarryNoCellValues(t *testing.T) {
 			assertClean(t, logs.String(), err.Error())
 		})
 	}
+}
+
+func TestScreenCSVEntities_ResolutionErrorBodiesCarryNoRequestValues(t *testing.T) {
+	sensitive := []string{"Jane Q Sensitive", "42 Private Lane", "jane@secret.example", "1961-07-04"}
+	echoed := func(status int) string {
+		return fmt.Sprintf(`{"status":%d,"message":["bad value Jane Q Sensitive for name","address \"42 PRIVATE LANE\" not found","contact jane%%40secret.example (jane@secret.example) rejected","dob 1961-07-04"],"success":false}`, status)
+	}
+	cases := []struct {
+		name       string
+		reply      reply
+		wantStatus int
+		wantInErr  string
+	}{
+		{"typed 400 echoing the request", reply{http.StatusBadRequest, echoed(400)}, 400, "bad value"},
+		{"untyped 503 echoing the request", reply{http.StatusServiceUnavailable, echoed(503)}, 503, "bad value"},
+		{"plain text body", reply{http.StatusInternalServerError, "upstream failed on query name=Jane+Q+Sensitive&address=42%20Private%20Lane"}, 500, "upstream failed"},
+		{"oversized body", reply{http.StatusBadRequest, `{"message":["` + strings.Repeat("x", 100000) + ` Jane Q Sensitive"]}`}, 400, "(truncated)"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, tokenReply("tok", 86400))
+			api.resolve = func(url.Values) reply { return tc.reply }
+			conn, _ := connectFake(t, api)
+			logs := captureLog(t)
+
+			_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t,
+				"Name,Address,Contact,Date of Birth\n"+strings.Join(sensitive, ",")+"\n"))
+			require.Error(t, err)
+
+			for _, text := range []string{err.Error(), logs.String()} {
+				lowered := strings.ToLower(text)
+				for _, v := range sensitive {
+					for _, variant := range []string{v, url.QueryEscape(v), url.PathEscape(v), strings.ReplaceAll(v, "@", "%40")} {
+						assert.NotContains(t, lowered, strings.ToLower(variant))
+					}
+				}
+			}
+			assert.Less(t, len(err.Error()), 2*maxErrorMessageRunes, "error text must be bounded")
+			assert.Contains(t, err.Error(), fmt.Sprint(tc.wantStatus), "status stays visible")
+			assert.Contains(t, err.Error(), tc.wantInErr, "a safe message stays visible")
+
+			var apiErr *core.APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, tc.wantStatus, apiErr.StatusCode)
+			for _, v := range sensitive {
+				assert.NotContains(t, apiErr.Error(), v)
+			}
+			if tc.wantStatus == http.StatusBadRequest {
+				var badRequest *sayari.BadRequest
+				require.ErrorAs(t, err, &badRequest)
+				assert.Nil(t, badRequest.Body, "the parsed body repeats the server text")
+			}
+		})
+	}
+}
+
+func TestSanitizeResolutionError(t *testing.T) {
+	values := []string{"Jane Q Sensitive", "x", " ", "", "Jane"}
+
+	t.Run("bare API error is rebuilt with scrubbed text", func(t *testing.T) {
+		in := core.NewAPIError(422, errors.New("name Jane Q Sensitive and JANE\nare\tinvalid"))
+		out := sanitizeResolutionError(in, values)
+		var apiErr *core.APIError
+		require.ErrorAs(t, out, &apiErr)
+		assert.Equal(t, 422, apiErr.StatusCode)
+		assert.Equal(t, "422: name [redacted] and [redacted] are invalid", out.Error())
+		assert.Contains(t, in.Error(), "Jane Q Sensitive", "the caller's original error is not mutated")
+	})
+
+	t.Run("API error without a body keeps its status", func(t *testing.T) {
+		out := sanitizeResolutionError(core.NewAPIError(502, nil), values)
+		assert.Equal(t, "502", out.Error())
+	})
+
+	t.Run("a wrapped API error is rescrubbed as text and still unwraps", func(t *testing.T) {
+		in := fmt.Errorf("resolution failed: %w", core.NewAPIError(400, errors.New("Jane Q Sensitive")))
+		out := sanitizeResolutionError(in, values)
+		assert.NotContains(t, out.Error(), "Jane")
+		assert.Contains(t, out.Error(), "400")
+		var apiErr *core.APIError
+		require.ErrorAs(t, out, &apiErr)
+		assert.Equal(t, 400, apiErr.StatusCode)
+	})
+
+	t.Run("cancellation passes through untouched", func(t *testing.T) {
+		out := sanitizeResolutionError(context.Canceled, values)
+		assert.Equal(t, context.Canceled, out)
+	})
+
+	t.Run("single-character values are left alone", func(t *testing.T) {
+		out := sanitizeResolutionError(core.NewAPIError(400, errors.New("x marks the spot")), []string{"x"})
+		assert.Equal(t, "400: x marks the spot", out.Error())
+	})
+
+	t.Run("text is bounded on rune boundaries and stripped of control characters", func(t *testing.T) {
+		long := strings.Repeat("é", maxErrorMessageRunes+50) + "\x00\x1b[31m"
+		out := sanitizeResolutionError(core.NewAPIError(500, errors.New(long)), nil)
+		assert.True(t, utf8.ValidString(out.Error()))
+		assert.Contains(t, out.Error(), "(truncated)")
+		assert.NotContains(t, out.Error(), "\x1b")
+	})
 }

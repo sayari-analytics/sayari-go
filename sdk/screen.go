@@ -316,7 +316,7 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 	}
 	entity, err := c.Resolution.Resolution(ctx, &entityInfo, opts...)
 	if err != nil {
-		return "", withoutQuery(err)
+		return "", sanitizeResolutionError(err, row)
 	}
 	if entity == nil {
 		return "", fmt.Errorf("resolution for CSV line %d: %w", data.line, ErrEmptyResponse)
