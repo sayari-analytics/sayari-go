@@ -204,6 +204,10 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 	return connection, nil
 }
 
+// getToken returns as soon as timeout expires. The generated retrier sleeps through its backoff without watching the
+// request context, so a retryable auth response near the deadline would otherwise hold the caller (and ConnectTo, and
+// the refresh loop) for up to one more backoff. The abandoned call finishes on its own: after the sleep the retrier
+// sees the expired context and issues no further request.
 func getToken(id, secret, baseURL string, timeout time.Duration) (*sayari.AuthResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -211,12 +215,32 @@ func getToken(id, secret, baseURL string, timeout time.Duration) (*sayari.AuthRe
 		option.WithBaseURL(baseURL),
 		option.WithHTTPClient(&replayingClient{base: http.DefaultClient}),
 	)
-	tokenResponse, err := authClient.GetToken(ctx, &sayari.GetToken{
-		ClientId:     id,
-		ClientSecret: secret,
-	})
-	if err != nil {
-		return nil, err
+	type result struct {
+		response *sayari.AuthResponse
+		err      error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		response, err := authClient.GetToken(ctx, &sayari.GetToken{
+			ClientId:     id,
+			ClientSecret: secret,
+		})
+		finished <- result{response, err}
+	}()
+
+	var tokenResponse *sayari.AuthResponse
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-finished:
+		if res.err != nil {
+			// a deadline that expired during a backoff can surface as the earlier API error
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, res.err
+		}
+		tokenResponse = res.response
 	}
 	if tokenResponse == nil || tokenResponse.AccessToken == "" {
 		return nil, ErrEmptyAccessToken

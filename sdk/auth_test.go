@@ -173,6 +173,30 @@ func TestConnectTo_StalledTokenRequestTimesOut(t *testing.T) {
 	assert.Less(t, time.Since(start), 5*time.Second)
 }
 
+// The generated retrier sleeps 500ms or more between attempts without watching the context; the token request must
+// still give up when its own deadline passes instead of riding out the backoff.
+func TestConnectTo_TokenDeadlineCutsRetryBackoffShort(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":503,"message":["unavailable"],"success":false}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	start := time.Now()
+	conn, err := connect("id", "secret", srv.URL, time.After, 100*time.Millisecond)
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	assert.Nil(t, conn)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, elapsed, 400*time.Millisecond, "returned only after the retry backoff")
+
+	// the abandoned call must not issue another request once its backoff ends
+	time.Sleep(1200 * time.Millisecond)
+	assert.EqualValues(t, 1, atomic.LoadInt32(&calls))
+}
+
 func TestMaintainToken_StalledRefreshIsRetried(t *testing.T) {
 	srv := stallingTokenServer(t, 1)
 	timer := newFakeTimer()
