@@ -161,6 +161,10 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 		case unresolvedRow := <-unresolvedChan:
 			unresolved = append(unresolved, unresolvedRow)
 		case err := <-errChan:
+			// a cancellation can surface as the worker's earlier API error or as the context error, depending on timing
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, nil, ctxErr
+			}
 			return nil, nil, nil, err
 		case <-done:
 			if err := ctx.Err(); err != nil {

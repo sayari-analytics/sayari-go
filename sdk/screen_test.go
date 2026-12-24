@@ -381,6 +381,23 @@ func TestRedactedCause_KeepsNetworkAndContextErrorsReadable(t *testing.T) {
 	assert.ErrorIs(t, redactedCause{cause: context.Canceled}, context.Canceled)
 }
 
+func TestScreenCSVEntities_CancellationWinsOverWorkerError(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		api := newFakeAPI(t, tokenReply("tok", 86400))
+		api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+		api.summary = func(string) reply {
+			cancel()
+			return reply{status: http.StatusNotFound, body: `{"status":404,"message":["boom"],"success":false}`}
+		}
+		conn, _ := connectFake(t, api)
+
+		_, _, _, err := conn.ScreenCSVEntities(ctx, writeCSV(t, "Name\nA\n"))
+		cancel()
+		assert.ErrorIs(t, err, context.Canceled)
+	}
+}
+
 func TestScreenCSVEntities_ReturnsEveryResult(t *testing.T) {
 	const rows = 40
 	api := newFakeAPI(t, tokenReply("tok", 86400))
