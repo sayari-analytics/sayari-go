@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -339,6 +341,44 @@ func TestScreenCSVEntities_CancelledContext(t *testing.T) {
 
 	_, _, _, err = conn.ScreenCSVEntities(ctx, filepath.Join(t.TempDir(), "missing.csv"))
 	assert.ErrorIs(t, err, context.Canceled, "a cancelled screen must not read the CSV")
+}
+
+func TestScreenCSVEntities_RedirectErrorsCarryNoCellValues(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
+	})
+	mux.HandleFunc("/v1/resolution", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/%ZZ?name=Jane+Q+Sensitive")
+		w.WriteHeader(http.StatusFound)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	conn, err := connect("id", "secret", srv.URL, newFakeTimer().after, tokenRequestTimeout)
+	require.NoError(t, err)
+	logs := captureLog(t)
+
+	_, _, _, err = conn.ScreenCSVEntities(context.Background(), writeCSV(t, "Name\nJane Q Sensitive\n"))
+
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr)
+	assert.Contains(t, urlErr.URL, "/v1/resolution")
+	for _, text := range []string{err.Error(), logs.String()} {
+		assert.NotContains(t, text, "Sensitive")
+		assert.NotContains(t, text, "%ZZ")
+	}
+	var cause redactedCause
+	require.ErrorAs(t, err, &cause, "the original cause must stay reachable")
+	assert.Contains(t, cause.cause.Error(), "Location", "the unredacted cause is what net/http produced")
+}
+
+func TestRedactedCause_KeepsNetworkAndContextErrorsReadable(t *testing.T) {
+	assert.Equal(t, context.Canceled.Error(), redactedCause{cause: context.Canceled}.Error())
+	assert.Equal(t, context.DeadlineExceeded.Error(), redactedCause{cause: context.DeadlineExceeded}.Error())
+	opErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	assert.Equal(t, opErr.Error(), redactedCause{cause: opErr}.Error())
+	assert.NotContains(t, redactedCause{cause: errors.New("secret")}.Error(), "secret")
+	assert.ErrorIs(t, redactedCause{cause: context.Canceled}, context.Canceled)
 }
 
 func TestScreenCSVEntities_ReturnsEveryResult(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -338,5 +339,23 @@ func withoutQuery(err error) error {
 		parsed.Fragment = ""
 		redacted = parsed.String()
 	}
-	return &url.Error{Op: urlErr.Op, URL: redacted, Err: urlErr.Err}
+	return &url.Error{Op: urlErr.Op, URL: redacted, Err: redactedCause{cause: urlErr.Err}}
 }
+
+// redactedCause keeps the original error reachable through Unwrap, so errors.Is and errors.As still match, but only
+// prints the cause when it is known not to quote request or response data. net/http formats an unparseable redirect
+// Location header, which can carry the screened query, into a plain string error; failing closed on anything that is
+// not a context or network error keeps that text out of returned errors and logs.
+type redactedCause struct {
+	cause error
+}
+
+func (e redactedCause) Error() string {
+	var netErr net.Error
+	if errors.Is(e.cause, context.Canceled) || errors.Is(e.cause, context.DeadlineExceeded) || errors.As(e.cause, &netErr) {
+		return e.cause.Error()
+	}
+	return "request failed (details withheld: they may contain screened-party data)"
+}
+
+func (e redactedCause) Unwrap() error { return e.cause }
