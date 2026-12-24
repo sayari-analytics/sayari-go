@@ -3,6 +3,7 @@ package sdk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -345,6 +346,66 @@ func TestConnection_WithHTTPClientKeepsLiveToken(t *testing.T) {
 	require.Len(t, reqs, 2)
 	assert.Equal(t, "token-1", reqs[0].Header.Get("Authorization"))
 	assert.Equal(t, "token-2", reqs[1].Header.Get("Authorization"))
+}
+
+func TestConnection_BareHTTPClientOptionStillAuthenticates(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400))
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
+	conn, _ := connectFake(t, api)
+	custom := &countingClient{}
+
+	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1", option.WithHTTPClient(custom))
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(1), atomic.LoadInt32(&custom.calls), "the caller's transport must send the request")
+	reqs := api.recorded("/v1/entity_summary/")
+	require.Len(t, reqs, 1)
+	assert.Equal(t, "token-1", reqs[0].Header.Get("Authorization"))
+}
+
+func TestConnection_ExplicitHeaderWinsOverBareHTTPClientToken(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("token-1", 86400))
+	api.summary = func(_ string) reply { return okJSON(summaryBody) }
+	conn, _ := connectFake(t, api)
+
+	_, err := conn.Entity.EntitySummary(context.Background(), "ent-1",
+		option.WithHTTPClient(&countingClient{}),
+		option.WithHTTPHeader(http.Header{"Authorization": {"other-identity"}}))
+	require.NoError(t, err)
+	assert.Equal(t, "other-identity", api.recorded("/v1/entity_summary/")[0].Header.Get("Authorization"))
+}
+
+func TestAuthorizer_ReplacesSupersededConnectionTokensButNotForeignOnes(t *testing.T) {
+	seen := make(chan string, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	tokens := &tokenStore{}
+	tokens.set("old")
+	tokens.set("new")
+	authz := &authorizer{base: http.DefaultClient, tokens: tokens}
+
+	for _, sent := range []string{"old", "new", "foreign"} {
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", sent)
+		resp, err := authz.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+	assert.Equal(t, []string{"new", "new", "foreign"}, []string{<-seen, <-seen, <-seen})
+}
+
+func TestTokenStore_RemembersOnlyRecentTokens(t *testing.T) {
+	tokens := &tokenStore{}
+	for i := 0; i < maxTokenHistory+3; i++ {
+		tokens.set(fmt.Sprintf("t%d", i))
+	}
+	assert.False(t, tokens.issued("t0"))
+	assert.True(t, tokens.issued(fmt.Sprintf("t%d", maxTokenHistory+2)))
+	assert.False(t, tokens.issued(""))
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

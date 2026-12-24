@@ -39,15 +39,23 @@ type Connection struct {
 	after        func(time.Duration) <-chan time.Time
 }
 
+// maxTokenHistory bounds how many superseded tokens are remembered. A token older than that expired long ago.
+const maxTokenHistory = 16
+
 type tokenStore struct {
-	mu    sync.RWMutex
-	token string
+	mu      sync.RWMutex
+	token   string
+	history []string
 }
 
 func (s *tokenStore) set(token string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.token = token
-	s.mu.Unlock()
+	s.history = append(s.history, token)
+	if len(s.history) > maxTokenHistory {
+		s.history = s.history[len(s.history)-maxTokenHistory:]
+	}
 }
 
 func (s *tokenStore) current() string {
@@ -56,13 +64,28 @@ func (s *tokenStore) current() string {
 	return s.token
 }
 
+// issued reports whether value is a token this connection obtained, current or superseded.
+func (s *tokenStore) issued(value string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, token := range s.history {
+		if token == value {
+			return true
+		}
+	}
+	return false
+}
+
+// authorizer sends every request with the connection's current token. An Authorization header the caller set
+// explicitly (option.WithHTTPHeader) wins; the connection's own initial token, which is also baked into the client
+// headers so that a request-scoped option.WithHTTPClient still authenticates, is replaced by the current one.
 type authorizer struct {
 	base   core.HTTPClient
 	tokens *tokenStore
 }
 
 func (a *authorizer) Do(req *http.Request) (*http.Response, error) {
-	if req.Header.Get("Authorization") != "" {
+	if existing := req.Header.Get("Authorization"); existing != "" && !a.tokens.issued(existing) {
 		return a.base.Do(req)
 	}
 	authed := req.Clone(req.Context())
@@ -158,7 +181,8 @@ func authorizedTransport(base core.HTTPClient, tokens *tokenStore) core.HTTPClie
 	return &replayingClient{base: &authorizer{base: base, tokens: tokens}}
 }
 
-// WithHTTPClient sends one request through client with the connection's current token; option.WithHTTPClient bypasses the token.
+// WithHTTPClient sends one request through client with the connection's current token. A bare option.WithHTTPClient
+// sends the token the connection started with, which stops working once that token expires and is refreshed.
 func (c *Connection) WithHTTPClient(client core.HTTPClient) option.RequestOption {
 	return option.WithHTTPClient(authorizedTransport(client, c.tokens))
 }
@@ -180,10 +204,15 @@ func connect(id, secret, baseURL string, after func(time.Duration) <-chan time.T
 		return nil, err
 	}
 
-	tokens := &tokenStore{token: tokenResponse.AccessToken}
+	tokens := &tokenStore{}
+	tokens.set(tokenResponse.AccessToken)
 	connection := &Connection{
 		Client: client.NewClient(
 			option.WithHTTPHeader(map[string][]string{
+				// The token as of connecting: it lets a request-scoped option.WithHTTPClient authenticate until that token
+				// expires. The authorizer replaces it with the live token, so a refresh only reaches requests that go
+				// through the connection's transport or Connection.WithHTTPClient.
+				"Authorization":      {tokenResponse.AccessToken},
 				"X-Fern-Language":    {"Go"},
 				"X-Fern-SDK-Version": {"0.0.1"},
 			}),
