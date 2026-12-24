@@ -15,12 +15,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	sayari "github.com/sayari-analytics/sayari-go/generated/go"
+	"github.com/sayari-analytics/sayari-go/generated/go/client"
+	"github.com/sayari-analytics/sayari-go/generated/go/core"
+	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
 func writeCSV(t *testing.T, content string) string {
@@ -381,20 +385,47 @@ func TestRedactedCause_KeepsNetworkAndContextErrorsReadable(t *testing.T) {
 	assert.ErrorIs(t, redactedCause{cause: context.Canceled}, context.Canceled)
 }
 
-func TestScreenCSVEntities_CancellationWinsOverWorkerError(t *testing.T) {
-	for i := 0; i < 20; i++ {
-		ctx, cancel := context.WithCancel(context.Background())
-		api := newFakeAPI(t, tokenReply("tok", 86400))
-		api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
-		api.summary = func(string) reply {
-			cancel()
-			return reply{status: http.StatusNotFound, body: `{"status":404,"message":["boom"],"success":false}`}
-		}
-		conn, _ := connectFake(t, api)
+// cancelOnFinalRetry cancels the caller's context when the last retryable response comes back. The generated retrier
+// then backs off and, with its attempts used up, returns the earlier *core.APIError even though the caller has
+// cancelled: the worker holds an API error at the moment the cancellation lands.
+type cancelOnFinalRetry struct {
+	base   core.HTTPClient
+	cancel context.CancelFunc
+	calls  int32
+}
 
-		_, _, _, err := conn.ScreenCSVEntities(ctx, writeCSV(t, "Name\nA\n"))
-		cancel()
-		assert.ErrorIs(t, err, context.Canceled)
+func (c *cancelOnFinalRetry) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.base.Do(req)
+	if err == nil && strings.Contains(req.URL.Path, "/entity_summary/") && atomic.AddInt32(&c.calls, 1) == 2 {
+		c.cancel()
+	}
+	return resp, err
+}
+
+func TestScreenCSVEntities_CancellationWinsOverWorkerError(t *testing.T) {
+	// Without the ctx-first check the worker's API error and the context error are equally likely, so many parallel
+	// rounds make a regression fail with overwhelming probability.
+	for i := 0; i < 12; i++ {
+		t.Run(fmt.Sprintf("round-%d", i), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			api := newFakeAPI(t, tokenReply("tok", 86400))
+			api.resolve = func(url.Values) reply { return resolvedTo("ent-1") }
+			api.summary = func(string) reply {
+				return reply{status: http.StatusServiceUnavailable, body: `{"status":503,"message":["boom"],"success":false}`}
+			}
+			conn, _ := connectFake(t, api)
+			conn.Client = client.NewClient(
+				option.WithBaseURL(api.URL()),
+				option.WithHTTPClient(&cancelOnFinalRetry{base: authorizedTransport(http.DefaultClient, conn.tokens), cancel: cancel}),
+			)
+
+			_, _, _, err := conn.ScreenCSVEntities(ctx, writeCSV(t, "Name\nA\n"))
+			assert.ErrorIs(t, err, context.Canceled)
+			var apiErr *core.APIError
+			assert.False(t, errors.As(err, &apiErr), "cancellation must not surface as the worker's API error: %v", err)
+		})
 	}
 }
 
