@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -489,4 +490,115 @@ func TestEndpoints_ErrorCodesAreKnown(t *testing.T) {
 	}
 	sort.Ints(unknown)
 	assert.Empty(t, unknown, "add a typed error check for these status codes")
+}
+
+// TestEndpoints_EncodeQueryParameters drives every service method through
+// reflection with its request struct's first scalar `url:` field populated, and
+// asserts the value reaches the wire as a query parameter. This covers the
+// "request has query parameters" branch of every generated client method, which
+// the zero-value requests in the endpoints table never take.
+func TestEndpoints_EncodeQueryParameters(t *testing.T) {
+	ctxType := reflect.TypeOf((*context.Context)(nil)).Elem()
+	rootType := reflect.TypeOf(client.Client{})
+	exercised := 0
+	for i := 0; i < rootType.NumField(); i++ {
+		field := rootType.Field(i)
+		if field.PkgPath != "" || field.Type.Kind() != reflect.Ptr {
+			continue
+		}
+		for j := 0; j < field.Type.NumMethod(); j++ {
+			method := field.Type.Method(j)
+			name := field.Name + "." + method.Name
+			mt := method.Type // receiver is arg 0
+
+			reqIdx := -1
+			for k := 1; k < mt.NumIn(); k++ {
+				if mt.In(k).Kind() == reflect.Ptr && mt.In(k).Elem().Kind() == reflect.Struct && mt.In(k) != reflect.TypeOf((*core.APIError)(nil)) {
+					reqIdx = k
+				}
+			}
+			if reqIdx < 0 || mt.In(1) != ctxType {
+				continue
+			}
+			reqType := mt.In(reqIdx).Elem()
+			queryField, queryName, want, expect, ok := firstQueryField(reqType)
+			if !ok {
+				continue
+			}
+
+			t.Run(name, func(t *testing.T) {
+				srv := newServer(t, always(http.StatusOK, `{}`))
+				c := srv.newClient()
+				args := []reflect.Value{reflect.ValueOf(c).Elem().FieldByName(field.Name), reflect.ValueOf(context.Background())}
+				for k := 2; k < mt.NumIn(); k++ {
+					switch {
+					case k == reqIdx:
+						req := reflect.New(reqType)
+						req.Elem().Field(queryField).Set(want)
+						args = append(args, req)
+					case mt.In(k).Kind() == reflect.String:
+						args = append(args, reflect.ValueOf("id-1"))
+					case mt.IsVariadic() && k == mt.NumIn()-1:
+						// no per-call options
+					default:
+						t.Skipf("unsupported argument %s", mt.In(k))
+					}
+				}
+				var out []reflect.Value
+				if mt.IsVariadic() {
+					out = method.Func.CallSlice(append(args, reflect.Zero(mt.In(mt.NumIn()-1))))
+				} else {
+					out = method.Func.Call(args)
+				}
+				if errv := out[len(out)-1]; !errv.IsNil() {
+					// A decode failure of the empty body is fine; the request
+					// shape is what this test asserts.
+					t.Logf("call returned %v", errv.Interface())
+				}
+				reqs := srv.requests()
+				require.Len(t, reqs, 1)
+				assert.Equal(t, expect, reqs[0].Query.Get(queryName),
+					"query %q on %s", queryName, name)
+			})
+			exercised++
+		}
+	}
+	assert.Greater(t, exercised, 40, "expected most list endpoints to take query parameters")
+}
+
+// firstQueryField finds a *int/*string/*bool field tagged `url:"name,..."` and a
+// non-zero value for it.
+func firstQueryField(t reflect.Type) (index int, name string, value reflect.Value, expect string, ok bool) {
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		tag := sf.Tag.Get("url")
+		// json:"-" marks query-only fields; others belong to the JSON body.
+		if tag == "" || tag == "-" || sf.Tag.Get("json") != "-" {
+			continue
+		}
+		n := strings.Split(tag, ",")[0]
+		if sf.Type.Kind() == reflect.Slice && sf.Type.Elem().Kind() == reflect.String {
+			v := reflect.MakeSlice(sf.Type, 1, 1)
+			v.Index(0).SetString("slice-value")
+			return i, n, v, "slice-value", true
+		}
+		if sf.Type.Kind() != reflect.Ptr {
+			continue
+		}
+		switch sf.Type.Elem().Kind() {
+		case reflect.Int:
+			v := reflect.New(sf.Type.Elem())
+			v.Elem().SetInt(7)
+			return i, n, v, "7", true
+		case reflect.String:
+			v := reflect.New(sf.Type.Elem())
+			v.Elem().SetString("q-value")
+			return i, n, v, "q-value", true
+		case reflect.Bool:
+			v := reflect.New(sf.Type.Elem())
+			v.Elem().SetBool(true)
+			return i, n, v, "true", true
+		}
+	}
+	return 0, "", reflect.Value{}, "", false
 }
