@@ -94,8 +94,11 @@ var readOnlyPOSTPaths = []string{
 	"/v1/trade/search/buyers",
 }
 
-func replaySafe(req *http.Request, previousStatus int) bool {
-	if previousStatus == http.StatusTooManyRequests {
+// A 429 proves the request was not processed only when the rate limiter answered the request itself. When the client
+// followed a redirect (for example a write that redirects to a read after committing), the 429 belongs to another
+// request and says nothing about whether the original write was applied.
+func replaySafe(req *http.Request, previous *sentBody) bool {
+	if previous.status == http.StatusTooManyRequests && !previous.redirected {
 		return true
 	}
 	switch req.Method {
@@ -112,7 +115,8 @@ func replaySafe(req *http.Request, previousStatus int) bool {
 }
 
 type sentBody struct {
-	status int
+	status     int
+	redirected bool
 }
 
 func (*sentBody) Read([]byte) (int, error) { return 0, io.EOF }
@@ -128,7 +132,7 @@ func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
 	if req.Body == nil || req.Body == http.NoBody || req.GetBody == nil {
 		return r.base.Do(req)
 	}
-	if previous, retried := req.Body.(*sentBody); retried && !replaySafe(req, previous.status) {
+	if previous, retried := req.Body.(*sentBody); retried && !replaySafe(req, previous) {
 		return nil, &ReplayRefusedError{Method: req.Method, Path: req.URL.Path, PreviousStatus: previous.status}
 	}
 	body, err := req.GetBody()
@@ -141,8 +145,13 @@ func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Body = &sentBody{status: resp.StatusCode}
+	req.Body = &sentBody{status: resp.StatusCode, redirected: wasRedirected(replay, resp)}
 	return resp, nil
+}
+
+func wasRedirected(sent *http.Request, resp *http.Response) bool {
+	final := resp.Request
+	return final != nil && (final.Method != sent.Method || final.URL.String() != sent.URL.String())
 }
 
 func authorizedTransport(base core.HTTPClient, tokens *tokenStore) core.HTTPClient {

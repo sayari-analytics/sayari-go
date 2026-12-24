@@ -436,6 +436,34 @@ func TestConnection_RateLimitedWriteIsReplayed(t *testing.T) {
 	assert.Equal(t, int32(2), atomic.LoadInt32(calls))
 }
 
+func TestConnection_RateLimitAfterRedirectedWriteIsNotReplayed(t *testing.T) {
+	var creates, reads int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":86400,"token_type":"Bearer"}`))
+	})
+	mux.HandleFunc("/v1/projects", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&creates, 1)
+		http.Redirect(w, r, "/v1/projects/created", http.StatusSeeOther)
+	})
+	mux.HandleFunc("/v1/projects/created", func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&reads, 1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	conn, err := connect("id", "secret", srv.URL, newFakeTimer().after, tokenRequestTimeout)
+	require.NoError(t, err)
+
+	_, err = conn.Project.CreateProject(context.Background(), &sayari.CreateProjectRequest{Label: "p"})
+
+	var refused *ReplayRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, http.StatusTooManyRequests, refused.PreviousStatus)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&creates), "the committed write must not be sent again")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&reads))
+}
+
 func TestReplayingClient(t *testing.T) {
 	bodies := make(chan string, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
