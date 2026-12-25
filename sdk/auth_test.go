@@ -627,3 +627,67 @@ func TestAuthorizer_InitialTokenStaysRecognizedAfterManyRefreshes(t *testing.T) 
 	}
 }
 
+func TestReplayingClient_RefusesReplayWithoutABody(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	client := &replayingClient{base: http.DefaultClient}
+
+	for _, tc := range []struct {
+		method   string
+		path     string
+		replayOK bool
+	}{
+		{http.MethodPost, "/v1/projects", false},
+		{http.MethodPatch, "/v1/projects/1", false},
+		{http.MethodPost, "/v1/resolution", true},
+		{http.MethodGet, "/v1/info", true},
+		{http.MethodDelete, "/v1/projects/1", true},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			hits.Store(0)
+			// the generated retrier sends the same request again after a retryable status
+			req, err := http.NewRequest(tc.method, srv.URL+tc.path, nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			resp, err = client.Do(req)
+			if tc.replayOK {
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				assert.Equal(t, int32(2), hits.Load())
+				return
+			}
+			var refused *ReplayRefusedError
+			require.ErrorAs(t, err, &refused)
+			assert.Equal(t, http.StatusServiceUnavailable, refused.PreviousStatus)
+			assert.Equal(t, int32(1), hits.Load(), "the write must not be sent again")
+		})
+	}
+
+	t.Run("the marker never reaches the server", func(t *testing.T) {
+		var contentLength atomic.Int64
+		var chunked atomic.Bool
+		probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			contentLength.Store(r.ContentLength)
+			chunked.Store(len(r.TransferEncoding) > 0)
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		t.Cleanup(probe.Close)
+		req, err := http.NewRequest(http.MethodPost, probe.URL+"/v1/projects", nil)
+		require.NoError(t, err)
+		for i := 0; i < 2; i++ {
+			resp, err := client.Do(req)
+			require.NoError(t, err, "a direct 429 may be retried")
+			require.NoError(t, resp.Body.Close())
+			assert.Zero(t, contentLength.Load())
+			assert.False(t, chunked.Load())
+		}
+	})
+}
+

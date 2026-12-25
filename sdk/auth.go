@@ -7,8 +7,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sayari-analytics/sayari-go/generated/go/core"
@@ -146,38 +148,68 @@ func replaySafe(req *http.Request, previous *sentBody) bool {
 	return false
 }
 
+// sentBody replaces the body of the caller's request once it has been sent, which is how a later attempt with the same
+// *http.Request is recognized as a retry. Only the clone handed to the base client ever carries a real body, so the
+// marker never reaches the wire.
 type sentBody struct {
 	status     int
 	redirected bool
+	// original is the request's own body before the marker replaced it: nil or http.NoBody for a bodiless request.
+	original io.ReadCloser
+	hasBody  bool
 }
 
 func (*sentBody) Read([]byte) (int, error) { return 0, io.EOF }
 
 func (*sentBody) Close() error { return nil }
 
-// replayingClient gives each attempt a fresh body because the generated retrier re-sends the same *http.Request, whose body is already drained.
+// replayingClient gives each attempt a fresh body because the generated retrier re-sends the same *http.Request, whose
+// body is already drained. It also remembers the previous attempt's outcome on that request, with or without a body,
+// so a write the server may already have applied is not sent again.
 type replayingClient struct {
 	base core.HTTPClient
 }
 
 func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
-	if req.Body == nil || req.Body == http.NoBody || req.GetBody == nil {
-		return r.base.Do(req)
-	}
-	if previous, retried := req.Body.(*sentBody); retried && !replaySafe(req, previous) {
+	previous, retried := req.Body.(*sentBody)
+	if retried && !replaySafe(req, previous) {
 		return nil, &ReplayRefusedError{Method: req.Method, Path: req.URL.Path, PreviousStatus: previous.status}
 	}
-	body, err := req.GetBody()
-	if err != nil {
-		return nil, err
+
+	original, hasBody := req.Body, req.Body != nil && req.Body != http.NoBody
+	if retried {
+		original, hasBody = previous.original, previous.hasBody
 	}
-	replay := req.Clone(req.Context())
-	replay.Body = body
+	if hasBody && req.GetBody == nil {
+		// a body that cannot be rewound cannot be tracked or replayed either; the first attempt goes through as it is
+		return r.base.Do(req)
+	}
+
+	// each hop of a redirect chain answers with its own first response byte, which is what tells a redirected 429
+	// from a direct one even when the chain ends back at the original method and URL
+	var responses atomic.Int32
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { responses.Add(1) },
+	})
+	replay := req.Clone(ctx)
+	replay.Body = original
+	if hasBody {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		replay.Body = body
+	}
 	resp, err := r.base.Do(replay)
 	if err != nil {
 		return nil, err
 	}
-	req.Body = &sentBody{status: resp.StatusCode, redirected: wasRedirected(replay, resp)}
+	req.Body = &sentBody{
+		status:     resp.StatusCode,
+		redirected: wasRedirected(replay, resp),
+		original:   original,
+		hasBody:    hasBody,
+	}
 	return resp, nil
 }
 
