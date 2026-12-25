@@ -527,7 +527,13 @@ func TestEndpoints_EncodeQueryParameters(t *testing.T) {
 			}
 
 			t.Run(name, func(t *testing.T) {
-				srv := newServer(t, always(http.StatusOK, `{}`))
+				// Reply with an empty value of the shape the endpoint decodes into, so
+				// the response decodes cleanly (slice results need `[]`, not `{}`).
+				body := `{}`
+				if mt.NumOut() > 1 && mt.Out(0).Kind() == reflect.Slice {
+					body = `[]`
+				}
+				srv := newServer(t, always(http.StatusOK, body))
 				c := srv.newClient()
 				args := []reflect.Value{reflect.ValueOf(c).Elem().FieldByName(field.Name), reflect.ValueOf(context.Background())}
 				for k := 2; k < mt.NumIn(); k++ {
@@ -551,9 +557,9 @@ func TestEndpoints_EncodeQueryParameters(t *testing.T) {
 					out = method.Func.Call(args)
 				}
 				if errv := out[len(out)-1]; !errv.IsNil() {
-					// A decode failure of the empty body is fine; the request
-					// shape is what this test asserts.
-					t.Logf("call returned %v", errv.Interface())
+					// The request shape is what this test asserts, but the
+					// empty fixture must decode, so a failure here is a real one.
+					t.Errorf("call returned %v", errv.Interface())
 				}
 				reqs := srv.requests()
 				require.Len(t, reqs, 1)
