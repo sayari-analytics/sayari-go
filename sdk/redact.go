@@ -250,7 +250,7 @@ func hexEscape(text string) (rune, bool) {
 	if len(text) < 6 || text[0] != '\\' || text[1] != 'u' {
 		return 0, false
 	}
-	n, err := strconv.ParseUint(text[2:6], 16, 32)
+	n, err := strconv.ParseUint(text[2:6], 16, 16)
 	if err != nil {
 		return 0, false
 	}
