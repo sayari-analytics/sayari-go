@@ -403,7 +403,8 @@ func TestTokenStore_RemembersOnlyRecentTokens(t *testing.T) {
 	for i := 0; i < maxTokenHistory+3; i++ {
 		tokens.set(fmt.Sprintf("t%d", i))
 	}
-	assert.False(t, tokens.issued("t0"))
+	assert.False(t, tokens.issued("t1"), "superseded tokens are forgotten once the history is full")
+	assert.True(t, tokens.issued("t0"), "the connection's initial token stays baked into its client headers")
 	assert.True(t, tokens.issued(fmt.Sprintf("t%d", maxTokenHistory+2)))
 	assert.False(t, tokens.issued(""))
 }
@@ -600,3 +601,29 @@ func TestReplayingClient(t *testing.T) {
 		assert.Len(t, bodies, 0)
 	})
 }
+
+func TestAuthorizer_InitialTokenStaysRecognizedAfterManyRefreshes(t *testing.T) {
+	seen := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Authorization")
+	}))
+	t.Cleanup(srv.Close)
+
+	tokens := &tokenStore{}
+	for i := 0; i <= maxTokenHistory+5; i++ {
+		tokens.set(fmt.Sprintf("t%d", i))
+	}
+	current := tokens.current()
+	authz := &authorizer{base: http.DefaultClient, tokens: tokens}
+
+	for sent, want := range map[string]string{"t0": current, current: current, "caller-supplied": "caller-supplied"} {
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", sent)
+		resp, err := authz.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, want, <-seen, "sent %q", sent)
+	}
+}
+

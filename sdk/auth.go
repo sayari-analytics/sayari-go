@@ -43,14 +43,20 @@ type Connection struct {
 const maxTokenHistory = 16
 
 type tokenStore struct {
-	mu      sync.RWMutex
-	token   string
+	mu    sync.RWMutex
+	token string
+	// initial is the token the connection started with. It stays baked into the client headers for the life of the
+	// connection, so it must stay recognizable however many refreshes follow; history alone would forget it.
+	initial string
 	history []string
 }
 
 func (s *tokenStore) set(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.initial == "" {
+		s.initial = token
+	}
 	s.token = token
 	s.history = append(s.history, token)
 	if len(s.history) > maxTokenHistory {
@@ -68,6 +74,9 @@ func (s *tokenStore) current() string {
 func (s *tokenStore) issued(value string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if value != "" && value == s.initial {
+		return true
+	}
 	for _, token := range s.history {
 		if token == value {
 			return true
