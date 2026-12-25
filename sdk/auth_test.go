@@ -691,3 +691,30 @@ func TestReplayingClient_RefusesReplayWithoutABody(t *testing.T) {
 	})
 }
 
+func TestReplayingClient_RefusesReplayAfterARedirectBackToTheSameURL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			// the write may have been applied here; the redirect returns to the very same method and URL
+			http.Redirect(w, r, r.URL.Path, http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	client := &replayingClient{base: http.DefaultClient}
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/projects", strings.NewReader(`{"label":"p"}`))
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+	require.Equal(t, resp.Request.Method, req.Method)
+	require.Equal(t, resp.Request.URL.String(), srv.URL+"/v1/projects", "final method and URL match the original")
+
+	_, err = client.Do(req)
+	var refused *ReplayRefusedError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, int32(2), hits.Load(), "no third request")
+}

@@ -206,7 +206,7 @@ func (r *replayingClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	req.Body = &sentBody{
 		status:     resp.StatusCode,
-		redirected: wasRedirected(replay, resp),
+		redirected: responses.Load() > 1 || wasRedirected(replay, resp),
 		original:   original,
 		hasBody:    hasBody,
 	}
