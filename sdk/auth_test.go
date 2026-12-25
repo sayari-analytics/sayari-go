@@ -604,7 +604,7 @@ func TestReplayingClient(t *testing.T) {
 
 func TestAuthorizer_InitialTokenStaysRecognizedAfterManyRefreshes(t *testing.T) {
 	seen := make(chan string, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		seen <- r.Header.Get("Authorization")
 	}))
 	t.Cleanup(srv.Close)
@@ -629,7 +629,7 @@ func TestAuthorizer_InitialTokenStaysRecognizedAfterManyRefreshes(t *testing.T) 
 
 func TestReplayingClient_RefusesReplayWithoutABody(t *testing.T) {
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
@@ -717,4 +717,12 @@ func TestReplayingClient_RefusesReplayAfterARedirectBackToTheSameURL(t *testing.
 	var refused *ReplayRefusedError
 	require.ErrorAs(t, err, &refused)
 	assert.Equal(t, int32(2), hits.Load(), "no third request")
+}
+
+func TestSentBody_IsAnEmptyMarker(t *testing.T) {
+	marker := &sentBody{status: http.StatusServiceUnavailable}
+	n, err := marker.Read(make([]byte, 8))
+	assert.Zero(t, n)
+	assert.ErrorIs(t, err, io.EOF)
+	assert.NoError(t, marker.Close())
 }
