@@ -3,11 +3,15 @@ package sdk
 import (
 	"encoding/json"
 	"errors"
+	"html"
 	"net/url"
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/sayari-analytics/sayari-go/generated/go/core"
@@ -17,27 +21,44 @@ const (
 	// maxErrorMessageRunes bounds how much of a server error body reaches a returned error or log line.
 	maxErrorMessageRunes = 512
 	redactedValue        = "[redacted]"
+	// withheldText replaces server text that could not be proven free of the screened values
+	withheldText = "[response text withheld: it may repeat screened-party data]"
 	// shorter values (a single letter, say) would match unrelated words and make the message useless
 	minRedactedValueLen = 2
 )
 
 // valueScrubber removes the screened request's own attribute values from text. A server error body can echo the
 // request back, and the request is screened-party PII.
+//
+// Replacing verbatim matches is only best effort: a body can echo a value re-encoded (JSON \uXXXX escapes, percent or
+// HTML entities), split across lines, or cased differently. So the scrubbed text must also be provably clean: after
+// decoding the transport encodings, no screened value may appear in it once case, whitespace and punctuation are
+// ignored. Text that cannot be proven clean is withheld whole instead of being scrubbed further, so a gap in the
+// scrubbing costs diagnostic detail, never the caller's data. Values too short to prove anything (see provable) are
+// only replaced where they match verbatim.
 type valueScrubber struct {
 	pattern *regexp.Regexp
+	// proofs are the canonical forms of the values that provablyClean checks for.
+	proofs []string
+	// failClosed is set when the replacement pattern could not be built; every non-empty text is then withheld.
+	failClosed bool
 }
 
 func newValueScrubber(values []string) *valueScrubber {
+	s := &valueScrubber{}
 	seen := map[string]bool{}
 	var variants []string
 	add := func(v string) {
+		// regexp rejects invalid UTF-8, which a CSV cell can carry (a Latin-1 byte, say)
+		v = strings.ToValidUTF8(v, "")
 		if len(v) >= minRedactedValueLen && !seen[v] {
 			seen[v] = true
 			variants = append(variants, v)
 		}
 	}
+	proofSeen := map[string]bool{}
 	for _, value := range values {
-		value = strings.TrimSpace(value)
+		value = strings.TrimSpace(strings.ToValidUTF8(value, ""))
 		if len(value) < minRedactedValueLen {
 			continue
 		}
@@ -48,9 +69,13 @@ func newValueScrubber(values []string) *valueScrubber {
 		if encoded, err := json.Marshal(value); err == nil {
 			add(strings.Trim(string(encoded), `"`))
 		}
+		if canon := canonical(value); provable(canon) && !proofSeen[canon] {
+			proofSeen[canon] = true
+			s.proofs = append(s.proofs, canon)
+		}
 	}
 	if len(variants) == 0 {
-		return &valueScrubber{}
+		return s
 	}
 	// longest first, so a value that contains another is replaced whole rather than leaving a fragment behind
 	sort.Slice(variants, func(i, j int) bool { return len(variants[i]) > len(variants[j]) })
@@ -58,21 +83,168 @@ func newValueScrubber(values []string) *valueScrubber {
 	for i, v := range variants {
 		quoted[i] = regexp.QuoteMeta(v)
 	}
-	return &valueScrubber{pattern: regexp.MustCompile("(?i)" + strings.Join(quoted, "|"))}
-}
-
-func (s *valueScrubber) contains(text string) bool {
-	return s.pattern != nil && s.pattern.MatchString(text)
-}
-
-// message scrubs, flattens whitespace and control characters (so a body cannot forge log lines) and bounds the text.
-func (s *valueScrubber) message(text string) string {
-	if s.pattern != nil {
-		text = s.pattern.ReplaceAllString(text, redactedValue)
+	pattern, err := regexp.Compile("(?i)" + strings.Join(quoted, "|"))
+	if err != nil {
+		// the error text quotes the pattern, which is made of screened values: drop it rather than return or log it
+		s.failClosed = true
+		return s
 	}
-	text = strings.Join(strings.FieldsFunc(strings.ToValidUTF8(text, ""), func(r rune) bool {
+	s.pattern = pattern
+	return s
+}
+
+// canonical keeps only the letters and digits of text, lower-cased: the form in which a value is recognizable however
+// the server spaced, punctuated or cased it.
+func canonical(text string) string {
+	var b strings.Builder
+	for _, r := range strings.ToValidUTF8(text, "") {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// provable reports whether a canonical value is distinctive enough to look for. A two-letter ASCII value would sit
+// inside almost any text and withhold every body; a two-rune value in another script is a whole name.
+func provable(canon string) bool {
+	runes := []rune(canon)
+	if len(runes) >= minProvableRunes {
+		return true
+	}
+	return len(runes) >= minRedactedValueLen && len(canon) > len(runes)
+}
+
+const (
+	minProvableRunes = 4
+	// maxDecodeRounds bounds how many layers of escaping are peeled off when looking for an echoed value.
+	maxDecodeRounds = 4
+)
+
+// provablyClean reports whether text, and every decoding of it, is free of the screened values.
+func (s *valueScrubber) provablyClean(text string) bool {
+	if len(s.proofs) == 0 {
+		return true
+	}
+	for round := 0; ; round++ {
+		canon := canonical(text)
+		for _, proof := range s.proofs {
+			if strings.Contains(canon, proof) {
+				return false
+			}
+		}
+		if round == maxDecodeRounds {
+			return true
+		}
+		decoded := decodeEscapes(text)
+		if decoded == text {
+			return true
+		}
+		text = decoded
+	}
+}
+
+// decodeEscapes undoes one layer of the encodings a server commonly applies when it echoes a value: JSON string
+// escapes, percent-encoding and HTML entities.
+func decodeEscapes(text string) string {
+	text = decodeJSONEscapes(text)
+	if unescaped, err := url.QueryUnescape(text); err == nil {
+		text = unescaped
+	}
+	return html.UnescapeString(text)
+}
+
+// decodeJSONEscapes decodes \uXXXX (including surrogate pairs) and the single-character JSON escapes; anything else
+// is left as it is.
+func decodeJSONEscapes(text string) string {
+	if !strings.Contains(text, `\`) {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\\' || i+1 >= len(text) {
+			b.WriteByte(text[i])
+			continue
+		}
+		switch c := text[i+1]; c {
+		case 'u':
+			r, width := decodeUnicodeEscape(text[i:])
+			if width == 0 {
+				b.WriteByte(text[i])
+				continue
+			}
+			b.WriteRune(r)
+			i += width - 1
+		case 'n', 't', 'r', 'b', 'f':
+			b.WriteByte(' ')
+			i++
+		case '"', '\\', '/':
+			b.WriteByte(c)
+			i++
+		default:
+			b.WriteByte(text[i])
+		}
+	}
+	return b.String()
+}
+
+// decodeUnicodeEscape decodes the \uXXXX (or surrogate pair) at the start of text and returns its width, or 0 when
+// text does not start with a well-formed escape.
+func decodeUnicodeEscape(text string) (rune, int) {
+	first, ok := hexEscape(text)
+	if !ok {
+		return 0, 0
+	}
+	if utf16.IsSurrogate(first) {
+		if second, ok := hexEscape(text[6:]); ok {
+			if r := utf16.DecodeRune(first, second); r != utf8.RuneError {
+				return r, 12
+			}
+		}
+		return utf8.RuneError, 6
+	}
+	return first, 6
+}
+
+func hexEscape(text string) (rune, bool) {
+	if len(text) < 6 || text[0] != '\\' || text[1] != 'u' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(text[2:6], 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return rune(n), true
+}
+
+func (s *valueScrubber) replace(text string) string {
+	if s.pattern == nil {
+		return text
+	}
+	return s.pattern.ReplaceAllString(text, redactedValue)
+}
+
+// contains reports whether text cannot be returned as it is: it carries a screened value, or could not be proven free of
+// one.
+func (s *valueScrubber) contains(text string) bool {
+	return s.failClosed || (s.pattern != nil && s.pattern.MatchString(text)) || !s.provablyClean(text)
+}
+
+// message scrubs, flattens whitespace and control characters (so a body cannot forge log lines), bounds the text and
+// withholds it if it cannot be proven free of the screened values.
+func (s *valueScrubber) message(text string) string {
+	text = s.replace(strings.ToValidUTF8(text, ""))
+	text = strings.Join(strings.FieldsFunc(text, func(r rune) bool {
 		return r < 0x20 || r == 0x7f || r == ' '
 	}), " ")
+	// a value split by a newline or tab only becomes matchable once the whitespace is flattened
+	text = s.replace(text)
+	if text == "" {
+		return ""
+	}
+	if s.failClosed || !s.provablyClean(text) {
+		return withheldText
+	}
 	if utf8.RuneCountInString(text) > maxErrorMessageRunes {
 		text = string([]rune(text)[:maxErrorMessageRunes]) + "...(truncated)"
 	}
@@ -119,7 +291,12 @@ func sanitizeResolutionError(err error, requestValues []string) error {
 	}
 
 	if text := err.Error(); scrubber.contains(text) || utf8.RuneCountInString(text) > maxErrorMessageRunes {
-		return &sanitizedError{msg: scrubber.message(text), cause: err}
+		msg := scrubber.message(text)
+		if msg == withheldText && apiErr != nil {
+			// the status code is still worth returning
+			msg = core.NewAPIError(apiErr.StatusCode, errors.New(withheldText)).Error()
+		}
+		return &sanitizedError{msg: msg, cause: err}
 	}
 	return err
 }
