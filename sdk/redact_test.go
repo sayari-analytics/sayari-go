@@ -1,12 +1,16 @@
 package sdk
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	sayari "github.com/sayari-analytics/sayari-go/generated/go"
 	"github.com/sayari-analytics/sayari-go/generated/go/core"
 )
 
@@ -82,4 +86,89 @@ func TestDecodeJSONEscapes(t *testing.T) {
 	assert.Equal(t, `end\`, decodeJSONEscapes(`end\`), "trailing backslash is left alone")
 	assert.Equal(t, string(rune(0x1F600)), decodeJSONEscapes(`\ud83d\ude00`))
 	assert.Equal(t, string(rune(0xFFFD)), decodeJSONEscapes(`\ud83d`), "lone surrogate decodes to the replacement rune")
+}
+
+func TestSanitizeResolutionError_UnicodeVariantsOfValues(t *testing.T) {
+	cases := []struct {
+		name   string
+		value  string
+		echoed string
+		leaked []string
+	}{
+		{"decomposed echo of a precomposed value", "Jos\u00e9 Mu\u00f1oz", "no match for Jose\u0301 Mun\u0303oz", []string{"Mun", "Jose"}},
+		{"precomposed echo of a decomposed value", "Jose\u0301 Mun\u0303oz", "no match for Jos\u00e9 Mu\u00f1oz", []string{"Mu", "Jos"}},
+		{"full-width echo", "Jane Sensitive", "no match for \uff2a\uff41\uff4e\uff45 \uff33\uff45\uff4e\uff53\uff49\uff54\uff49\uff56\uff45", []string{"\uff33"}},
+		{"upper-cased and accent-stripped echo", "Jos\u00e9 Mu\u00f1oz", "no match for JOSE MUNOZ", []string{"MUNOZ"}},
+		{"ligature echo", "Of\ufb01cer Smith", "no match for Officer Smith", []string{"Smith"}},
+		{"zero-width characters inside the echo", "Jane Sensitive", "no match for Jane\u200b Sens\u200ditive", []string{"Sens"}},
+		{"escaped decomposed echo", "Jos\u00e9 Mu\u00f1oz", `no match for Jose\u0301 Mun\u0303oz`, []string{"Mun"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, in := range []error{
+				core.NewAPIError(422, errors.New(tc.echoed)),
+				errors.New(tc.echoed),
+			} {
+				out := sanitizeResolutionError(in, []string{tc.value})
+				for _, leaked := range tc.leaked {
+					assert.NotContains(t, out.Error(), leaked)
+				}
+				assert.Contains(t, out.Error(), "withheld")
+			}
+		})
+	}
+
+	t.Run("an unrelated body is kept", func(t *testing.T) {
+		out := sanitizeResolutionError(core.NewAPIError(422, errors.New("date of birth is required")), []string{"Jos\u00e9 Mu\u00f1oz"})
+		assert.Equal(t, "422: date of birth is required", out.Error())
+	})
+}
+
+func TestSanitizeResolutionError_ShortValuesAreFoundAsWholeWords(t *testing.T) {
+	values := []string{"Li", "US", "x"}
+	for _, body := range []string{"name \uff2c\uff49 not found", `country \u0055\u0053 rejected`, "country u s u\u0308s"} {
+		out := sanitizeResolutionError(core.NewAPIError(400, errors.New(body)), values)
+		assert.Equal(t, "400: "+withheldText, out.Error(), body)
+	}
+	// a verbatim match is simply replaced
+	out := sanitizeResolutionError(core.NewAPIError(400, errors.New("name LI not found")), values)
+	assert.Equal(t, "400: name [redacted] not found", out.Error())
+	// inside a longer word the value says nothing about the request, and withholding every body would
+	out = sanitizeResolutionError(core.NewAPIError(400, errors.New("required field missing")), values)
+	assert.Equal(t, "400: required field missing", out.Error())
+}
+
+func TestSanitizeResolutionError_UndecodableLayersFailClosed(t *testing.T) {
+	// each layer of percent-encoding hides the value one level deeper; past the bound the text cannot be shown clean
+	body := "Jane Sensitive"
+	for i := 0; i < maxDecodeRounds+2; i++ {
+		body = url.QueryEscape(body)
+	}
+	out := sanitizeResolutionError(core.NewAPIError(400, errors.New("echo "+body)), []string{"Jane Sensitive"})
+	assert.Equal(t, "400: "+withheldText, out.Error())
+}
+
+func TestScreenCSVEntities_EncodedEchoesReachNeitherErrorNorLogs(t *testing.T) {
+	api := newFakeAPI(t, tokenReply("tok", 86400))
+	api.resolve = func(url.Values) reply {
+		return reply{http.StatusBadRequest, `{"message":["bad name Jose\u0301 Mun\u0303oz","address 42 PRIV\u0041TE LANE"]}`}
+	}
+	conn, _ := connectFake(t, api)
+	logs := captureLog(t)
+
+	_, _, _, err := conn.ScreenCSVEntities(context.Background(), writeCSV(t,
+		"Name,Address\nJos\u00e9 Mu\u00f1oz,42 Private Lane\n"))
+	require.Error(t, err)
+
+	for _, text := range []string{err.Error(), logs.String()} {
+		for _, leaked := range []string{"Mun", "Mu\u00f1", "PRIV", "Private", "Jos"} {
+			assert.NotContains(t, text, leaked)
+		}
+	}
+	assert.Contains(t, err.Error(), "400")
+	var apiErr *core.APIError
+	require.ErrorAs(t, err, &apiErr)
+	var badRequest *sayari.BadRequest
+	require.ErrorAs(t, err, &badRequest)
+	assert.Nil(t, badRequest.Body)
 }

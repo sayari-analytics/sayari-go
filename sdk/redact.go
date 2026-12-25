@@ -14,6 +14,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/sayari-analytics/sayari-go/generated/go/core"
 )
 
@@ -38,8 +40,11 @@ const (
 // only replaced where they match verbatim.
 type valueScrubber struct {
 	pattern *regexp.Regexp
-	// proofs are the canonical forms of the values that provablyClean checks for.
+	// proofs are the canonical forms of the values that provablyClean checks for as substrings.
 	proofs []string
+	// wholeWords are the canonical forms of values too short to look for inside other words; they are checked as
+	// whole words instead.
+	wholeWords map[string]bool
 	// failClosed is set when the replacement pattern could not be built; every non-empty text is then withheld.
 	failClosed bool
 }
@@ -69,9 +74,16 @@ func newValueScrubber(values []string) *valueScrubber {
 		if encoded, err := json.Marshal(value); err == nil {
 			add(strings.Trim(string(encoded), `"`))
 		}
-		if canon := canonical(value); provable(canon) && !proofSeen[canon] {
+		if canon := canonical(value); canon != "" && !proofSeen[canon] {
 			proofSeen[canon] = true
-			s.proofs = append(s.proofs, canon)
+			if substringProvable(canon) {
+				s.proofs = append(s.proofs, canon)
+			} else {
+				if s.wholeWords == nil {
+					s.wholeWords = map[string]bool{}
+				}
+				s.wholeWords[canon] = true
+			}
 		}
 	}
 	if len(variants) == 0 {
@@ -93,21 +105,36 @@ func newValueScrubber(values []string) *valueScrubber {
 	return s
 }
 
-// canonical keeps only the letters and digits of text, lower-cased: the form in which a value is recognizable however
-// the server spaced, punctuated or cased it.
+// canonical reduces text to the form in which a value is recognizable however it was spelled: compatibility
+// decomposed (so precomposed and combining accents, full-width and other width or ligature variants agree), stripped of
+// combining marks and format characters, lower-cased, and keeping only letters and digits.
 func canonical(text string) string {
 	var b strings.Builder
-	for _, r := range strings.ToValidUTF8(text, "") {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+	for _, r := range norm.NFKD.String(strings.ToValidUTF8(text, "")) {
+		switch {
+		case unicode.IsMark(r), unicode.Is(unicode.Cf, r):
+		case unicode.IsLetter(r), unicode.IsDigit(r):
 			b.WriteRune(unicode.ToLower(r))
 		}
 	}
 	return b.String()
 }
 
-// provable reports whether a canonical value is distinctive enough to look for. A two-letter ASCII value would sit
-// inside almost any text and withhold every body; a two-rune value in another script is a whole name.
-func provable(canon string) bool {
+// canonicalWords is canonical applied to each run of letters and digits of text.
+func canonicalWords(text string) []string {
+	words := strings.FieldsFunc(norm.NFKD.String(strings.ToValidUTF8(text, "")), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && !unicode.Is(unicode.Cf, r)
+	})
+	for i, word := range words {
+		words[i] = canonical(word)
+	}
+	return words
+}
+
+// substringProvable reports whether a canonical value is distinctive enough to look for inside other words. A
+// two-letter ASCII value would sit inside almost any text and withhold every body; a two-rune value in another script
+// is a whole name.
+func substringProvable(canon string) bool {
 	runes := []rune(canon)
 	if len(runes) >= minProvableRunes {
 		return true
@@ -121,20 +148,15 @@ const (
 	maxDecodeRounds = 4
 )
 
-// provablyClean reports whether text, and every decoding of it, is free of the screened values.
+// provablyClean reports whether text, and every decoding of it, is free of the screened values. It fails closed: text
+// that is still being decoded after maxDecodeRounds layers cannot be shown clean.
 func (s *valueScrubber) provablyClean(text string) bool {
-	if len(s.proofs) == 0 {
+	if len(s.proofs) == 0 && len(s.wholeWords) == 0 {
 		return true
 	}
-	for round := 0; ; round++ {
-		canon := canonical(text)
-		for _, proof := range s.proofs {
-			if strings.Contains(canon, proof) {
-				return false
-			}
-		}
-		if round == maxDecodeRounds {
-			return true
+	for round := 0; round <= maxDecodeRounds; round++ {
+		if s.echoes(text) {
+			return false
 		}
 		decoded := decodeEscapes(text)
 		if decoded == text {
@@ -142,6 +164,24 @@ func (s *valueScrubber) provablyClean(text string) bool {
 		}
 		text = decoded
 	}
+	return false
+}
+
+func (s *valueScrubber) echoes(text string) bool {
+	canon := canonical(text)
+	for _, proof := range s.proofs {
+		if strings.Contains(canon, proof) {
+			return true
+		}
+	}
+	if len(s.wholeWords) > 0 {
+		for _, word := range canonicalWords(text) {
+			if s.wholeWords[word] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // decodeEscapes undoes one layer of the encodings a server commonly applies when it echoes a value: JSON string
