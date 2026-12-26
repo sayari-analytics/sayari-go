@@ -5,15 +5,21 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 
 	sayari "github.com/sayari-analytics/sayari-go/generated/go"
+	"github.com/sayari-analytics/sayari-go/generated/go/option"
 )
 
 var ErrNoMatchFound = errors.New("no match found for this entity")
+
+var ErrEmptyResponse = errors.New("API returned an empty response body")
 
 const (
 	name        = "name"
@@ -36,31 +42,58 @@ var attributeFieldsMap = map[string]string{
 	entityType:  "Must be from the enum set",
 }
 
-func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]int, csvDataChan chan []string,
-	summaryChan chan sayari.EntitySummaryResponse, unresolvedChan chan []string, wg *sync.WaitGroup, errChan chan error) {
-	for row := range csvDataChan {
+var ErrMissingHeader = errors.New("csv has no header row")
+
+type csvRow struct {
+	line   int
+	fields []string
+}
+
+func screenCSV(ctx context.Context, c *Connection, attributeColMap map[string][]int, csvDataChan <-chan csvRow,
+	summaryChan chan<- sayari.EntitySummaryResponse, unresolvedChan chan<- []string, wg *sync.WaitGroup, errChan chan<- error) {
+	defer wg.Done()
+	for data := range csvDataChan {
+		row := data.fields
 		// Attempt to resolve each entity
-		entityID, err := resolveEntity(ctx, c, attributeColMap, row)
+		entityID, err := resolveEntity(ctx, c, attributeColMap, data)
 		if err != nil {
 			// return if we have an error more serious than being unable to resolve
-			if err != ErrNoMatchFound {
-				errChan <- err
+			if !errors.Is(err, ErrNoMatchFound) {
+				sendErr(ctx, errChan, err)
 				return
 			}
 			// track unresolved rows
-			unresolvedChan <- row
+			select {
+			case unresolvedChan <- row:
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		// Get risks
 		entitySummary, err := c.Entity.EntitySummary(ctx, entityID)
 		if err != nil {
-			log.Printf("Error fetching entity '%v' ID '%v'", row[attributeColMap[name][0]], entityID)
-			errChan <- err
+			log.Printf("Error fetching entity summary for CSV line %d, entity ID '%v'", data.line, entityID)
+			sendErr(ctx, errChan, err)
 			return
 		}
-		summaryChan <- *entitySummary
+		if entitySummary == nil {
+			sendErr(ctx, errChan, fmt.Errorf("entity summary for CSV line %d, entity ID '%v': %w", data.line, entityID, ErrEmptyResponse))
+			return
+		}
+		select {
+		case summaryChan <- *entitySummary:
+		case <-ctx.Done():
+			return
+		}
 	}
-	wg.Done()
+}
+
+func sendErr(ctx context.Context, errChan chan<- error, err error) {
+	select {
+	case errChan <- err:
+	case <-ctx.Done():
+	}
 }
 
 func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*sayari.EntitySummaryResponse, []*sayari.EntitySummaryResponse, [][]string, error) {
@@ -69,20 +102,25 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 	var unresolved [][]string
 
 	// Load in CSV
-	rows, err := loadCSV(csvPath)
+	header, rows, err := loadCSV(ctx, csvPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	// create a map of the columns to be able to look up which contains which attribute
 	attributeColMap := make(map[string][]int)
+	if err := mapCSV(header, attributeColMap); err != nil {
+		return nil, nil, nil, err
+	}
 
-	// create channels to handle this work concurrently
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// concurrency reduced from 3 -> 1 to cope with rate limiting
 	numWorkers := 1
-	csvDataChan := make(chan []string, numWorkers)
-	summaryChan := make(chan sayari.EntitySummaryResponse, numWorkers)
-	unresolvedChan := make(chan []string, numWorkers)
+	csvDataChan := make(chan csvRow)
+	// Unbuffered results are all received before the workers finish, so done cannot overtake a pending result.
+	summaryChan := make(chan sayari.EntitySummaryResponse)
+	unresolvedChan := make(chan []string)
 	errChan := make(chan error)
 	var wg = sync.WaitGroup{}
 
@@ -94,27 +132,21 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 
 	// send data to workers
 	go func() {
-		for i, row := range rows {
-			// Use the first row to map the columns
-			if i == 0 {
-				err = mapCSV(row, attributeColMap)
-				if err != nil {
-					errChan <- err
-				}
-				continue
+		defer close(csvDataChan)
+		for _, row := range rows {
+			select {
+			case csvDataChan <- row:
+			case <-ctx.Done():
+				return
 			}
-
-			// Send row to workers
-			csvDataChan <- row
 		}
-		close(csvDataChan)
 	}()
 
 	// signal when all the workers are done
-	done := make(chan bool)
+	done := make(chan struct{})
 	go func() {
 		wg.Wait()
-		done <- true
+		close(done)
 	}()
 
 	// read results off the channels and return when done
@@ -128,28 +160,55 @@ func (c *Connection) ScreenCSVEntities(ctx context.Context, csvPath string) ([]*
 			}
 		case unresolvedRow := <-unresolvedChan:
 			unresolved = append(unresolved, unresolvedRow)
-		case err = <-errChan:
+		case err := <-errChan:
+			// a cancellation can surface as the worker's earlier API error or as the context error, depending on timing
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, nil, ctxErr
+			}
 			return nil, nil, nil, err
 		case <-done:
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, err
+			}
 			return riskyEntities, nonRiskyEntities, unresolved, nil
 		}
 	}
 }
 
-func loadCSV(csvPath string) ([][]string, error) {
+func loadCSV(ctx context.Context, csvPath string) ([]string, []csvRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	data, err := os.Open(csvPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer data.Close()
 
 	reader := csv.NewReader(data)
-	rows, err := reader.ReadAll()
+	header, err := reader.Read()
+	if errors.Is(err, io.EOF) {
+		return nil, nil, ErrMissingHeader
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return rows, nil
+	var rows []csvRow
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		fields, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			return header, rows, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		line, _ := reader.FieldPos(0)
+		rows = append(rows, csvRow{line: line, fields: fields})
+	}
 }
 
 // determine which fields are in which columns
@@ -170,8 +229,30 @@ func mapCSV(row []string, attributeColMap map[string][]int) error {
 	return nil
 }
 
-func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[string][]int, row []string) (string, error) {
+type InvalidCellError struct {
+	Line   int
+	Column int
+	Field  string
+}
+
+func isStrongOrWeakIdentifierType(value string) bool {
+	if _, err := sayari.NewIdentifierTypeFromString(value); err == nil {
+		return true
+	}
+	_, err := sayari.NewWeakIdentifierTypeFromString(value)
+	return err == nil
+}
+
+func (e *InvalidCellError) Error() string {
+	return fmt.Sprintf("CSV line %d, column %d (%s): value is not a valid %s", e.Line, e.Column, e.Field, e.Field)
+}
+
+func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[string][]int, data csvRow) (string, error) {
+	row := data.fields
 	var entityInfo sayari.Resolution
+	invalid := func(colNum int, field string) error {
+		return &InvalidCellError{Line: data.line, Column: colNum + 1, Field: field}
+	}
 
 	if colNums, ok := attributeColMap[name]; ok {
 		for _, colNum := range colNums {
@@ -179,38 +260,25 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 		}
 	}
 
+	// The generated encoder silently drops the BothIdentifierTypes union, so identifiers are sent as an explicit query parameter.
+	identifiers := url.Values{}
 	if colNums, ok := attributeColMap[identifier]; ok {
 		for _, colNum := range colNums {
-			var bothIdentifier *sayari.BothIdentifierTypes
 			providedIdentifier := strings.ToLower(row[colNum])
-			// attempt to get Identifier
-			thisIdentifier, err := sayari.NewIdentifierTypeFromString(providedIdentifier)
-			if err != nil {
-				bothIdentifier = sayari.NewBothIdentifierTypesFromIdentifierType(thisIdentifier)
+			if !isStrongOrWeakIdentifierType(providedIdentifier) {
+				return "", invalid(colNum, identifier)
 			}
-
-			// if that didn't work, attempt to get weak identifier
-			thisWeakIdentifier, err := sayari.NewWeakIdentifierTypeFromString(providedIdentifier)
-			if err != nil {
-				bothIdentifier = sayari.NewBothIdentifierTypesFromWeakIdentifierType(thisWeakIdentifier)
-			}
-
-			if bothIdentifier == nil {
-				log.Printf("Failed to resolve entity. '%v' is not a valid strong or weak identifier type.", row[colNum])
-				return "", fmt.Errorf("'%v' is not a valid strong or weak identifier type", row[colNum])
-			}
-
-			entityInfo.Identifier = append(entityInfo.Identifier, bothIdentifier)
+			identifiers.Add(identifier, providedIdentifier)
 		}
 	}
 
 	if colNums, ok := attributeColMap[country]; ok {
 		for _, colNum := range colNums {
-			country, err := sayari.NewCountryFromString(row[colNum])
+			parsedCountry, err := sayari.NewCountryFromString(row[colNum])
 			if err != nil {
-				return "", err
+				return "", invalid(colNum, country)
 			}
-			entityInfo.Country = append(entityInfo.Country, &country)
+			entityInfo.Country = append(entityInfo.Country, &parsedCountry)
 		}
 	}
 
@@ -234,21 +302,64 @@ func resolveEntity(ctx context.Context, c *Connection, attributeColMap map[strin
 
 	if colNums, ok := attributeColMap[entityType]; ok {
 		for _, colNum := range colNums {
-			entityType, err := sayari.NewEntitiesFromString(row[colNum])
+			parsedType, err := sayari.NewEntitiesFromString(row[colNum])
 			if err != nil {
-				return "", err
+				return "", invalid(colNum, entityType)
 			}
-			entityInfo.Type = append(entityInfo.Type, &entityType)
+			entityInfo.Type = append(entityInfo.Type, &parsedType)
 		}
 	}
 
-	entity, err := c.Resolution.Resolution(ctx, &entityInfo)
-	if err != nil {
-		return "", err
+	var opts []option.RequestOption
+	if len(identifiers) > 0 {
+		opts = append(opts, option.WithQueryParameters(identifiers))
 	}
-
+	entity, err := c.Resolution.Resolution(ctx, &entityInfo, opts...)
+	if err != nil {
+		return "", sanitizeResolutionError(err, row)
+	}
+	if entity == nil {
+		return "", fmt.Errorf("resolution for CSV line %d: %w", data.line, ErrEmptyResponse)
+	}
 	if len(entity.Data) == 0 {
 		return "", ErrNoMatchFound
 	}
+	if entity.Data[0] == nil {
+		return "", fmt.Errorf("resolution match for CSV line %d: %w", data.line, ErrEmptyResponse)
+	}
 	return entity.Data[0].EntityId, nil
 }
+
+func withoutQuery(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	redacted := "<unparseable URL>"
+	if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		parsed.Fragment = ""
+		redacted = parsed.String()
+	}
+	return &url.Error{Op: urlErr.Op, URL: redacted, Err: redactedCause{cause: urlErr.Err}}
+}
+
+// redactedCause keeps the original error reachable through Unwrap, so errors.Is and errors.As still match, but only
+// prints the cause when it is known not to quote request or response data. net/http formats an unparseable redirect
+// Location header, which can carry the screened query, into a plain string error; failing closed on anything that is
+// not a context or network error keeps that text out of returned errors and logs.
+type redactedCause struct {
+	cause error
+}
+
+func (e redactedCause) Error() string {
+	var netErr net.Error
+	if errors.Is(e.cause, context.Canceled) || errors.Is(e.cause, context.DeadlineExceeded) || errors.As(e.cause, &netErr) {
+		return e.cause.Error()
+	}
+	return "request failed (details withheld: they may contain screened-party data)"
+}
+
+func (e redactedCause) Unwrap() error { return e.cause }

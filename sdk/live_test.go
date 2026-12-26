@@ -3,11 +3,13 @@ package sdk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,39 +21,48 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestMain(m *testing.M) {
-	setup()
-	exitVal := m.Run()
-	os.Exit(exitVal)
-}
+var (
+	api      *Connection
+	limit    = 2 // limit to speed things up
+	liveOnce sync.Once
+	liveErr  error
+	liveSkip string
+)
 
-var api *Connection
-var limit = 2 // limit to speed things up
-
-func setup() {
-	// load ENV file if ENV vars are not set
-	if os.Getenv("CLIENT_ID") == "" || os.Getenv("CLIENT_SECRET") == "" {
-		err := godotenv.Load("../.env")
-		if err != nil {
-			log.Fatalf("Failed to load .env file. Err: %v", err)
+func requireLive(t *testing.T) {
+	t.Helper()
+	liveOnce.Do(func() {
+		// load ENV file if ENV vars are not set
+		if os.Getenv("CLIENT_ID") == "" || os.Getenv("CLIENT_SECRET") == "" {
+			if err := godotenv.Load("../.env"); err != nil && !errors.Is(err, os.ErrNotExist) {
+				liveErr = fmt.Errorf("failed to load ../.env: %w", err)
+				return
+			}
 		}
-	}
+		if os.Getenv("CLIENT_ID") == "" || os.Getenv("CLIENT_SECRET") == "" {
+			liveSkip = "live API test: CLIENT_ID/CLIENT_SECRET not set and ../.env not found"
+			return
+		}
 
-	// Use the base URL ENV var if provided
-	baseURL := sayari.Environments.Production
-	if os.Getenv("BASE_URL") != "" {
-		baseURL = os.Getenv("BASE_URL")
-	}
+		// Use the base URL ENV var if provided
+		baseURL := sayari.Environments.Production
+		if os.Getenv("BASE_URL") != "" {
+			baseURL = os.Getenv("BASE_URL")
+		}
 
-	// Create a client that is authed against the desired API
-	var err error
-	api, err = ConnectTo(os.Getenv("CLIENT_ID"), os.Getenv("CLIENT_SECRET"), baseURL)
-	if err != nil {
-		log.Fatalf("Failed to connect. Err: %v", err)
+		// Create a client that is authed against the desired API
+		api, liveErr = ConnectTo(os.Getenv("CLIENT_ID"), os.Getenv("CLIENT_SECRET"), baseURL)
+	})
+	if liveSkip != "" {
+		t.Skip(liveSkip)
+	}
+	if liveErr != nil {
+		t.Fatalf("Failed to connect to the live API. Err: %v", liveErr)
 	}
 }
 
 func TestSources(t *testing.T) {
+	requireLive(t)
 	// list sources using current Ontology API (replaces deprecated Source.ListSources)
 	sources, err := api.Ontology.GetSources(context.Background(), &sayari.GetOntologySourcesRequest{})
 	handleError(t, err)
@@ -59,6 +70,7 @@ func TestSources(t *testing.T) {
 }
 
 func TestEntities(t *testing.T) {
+	requireLive(t)
 	// search for an entity with a random string
 	randomString := generateRandomString(3)
 
@@ -144,6 +156,7 @@ func TestEntities(t *testing.T) {
 }
 
 func TestResolution(t *testing.T) {
+	requireLive(t)
 	// resolve entity with random string
 	randomString := generateRandomString(3)
 
@@ -162,6 +175,7 @@ func TestResolution(t *testing.T) {
 }
 
 func TestRecords(t *testing.T) {
+	requireLive(t)
 	// resolve entity with random string
 	randomString := generateRandomString(3)
 
@@ -199,6 +213,7 @@ func TestRecords(t *testing.T) {
 }
 
 func TestOwnershipTraversal(t *testing.T) {
+	requireLive(t)
 	// resolve entity with random string
 	randomString := generateRandomString(3)
 
@@ -283,6 +298,7 @@ func TestOwnershipTraversal(t *testing.T) {
 
 /* FIXME: on hold until we can align on how we want to handle pagination
 func TestEntityPagination(t *testing.T) {
+	requireLive(t)
 	searchTerm := "David Konigsberg"
 	info, err := api.Search.SearchEntity(context.Background(), &sayari.SearchEntity{Q: searchTerm, Limit: sayari.Int(1)})
 	handleError(t, err)
@@ -308,6 +324,7 @@ func TestEntityPagination(t *testing.T) {
 }
 
 func TestRecordPagination(t *testing.T) {
+	requireLive(t)
 	searchTerm := "David Konigsberg"
 	info, err := api.Search.SearchRecord(context.Background(), &sayari.SearchRecord{Q: searchTerm, Limit: sayari.Int(1)})
 	handleError(t, err)
@@ -319,6 +336,7 @@ func TestRecordPagination(t *testing.T) {
 }
 
 func TestTraversalPagination(t *testing.T) {
+	requireLive(t)
 	searchTerm := "David Konigsberg"
 	entitySearchResults, err := api.Search.SearchEntity(context.Background(), &sayari.SearchEntity{Q: searchTerm, Limit: sayari.Int(1)})
 	handleError(t, err)
@@ -333,6 +351,7 @@ func TestTraversalPagination(t *testing.T) {
 */
 
 func TestShipmentSearch(t *testing.T) {
+	requireLive(t)
 	// search for shipments with a random string
 	randomString := generateRandomString(3)
 
@@ -382,6 +401,7 @@ func TestShipmentSearch(t *testing.T) {
 }
 
 func TestSupplierSearch(t *testing.T) {
+	requireLive(t)
 	// search for suppliers with a random string
 	randomString := generateRandomString(3)
 
@@ -397,6 +417,7 @@ func TestSupplierSearch(t *testing.T) {
 }
 
 func TestBuyerSearch(t *testing.T) {
+	requireLive(t)
 	// search for suppliers with a random string
 	randomString := generateRandomString(3)
 
@@ -413,6 +434,7 @@ func TestBuyerSearch(t *testing.T) {
 
 // Currently this test will only work on the prod env/user
 func TestUsage(t *testing.T) {
+	requireLive(t)
 	if api.baseURL == sayari.Environments.Production {
 		usage, err := api.Info.GetUsage(context.Background(), &sayari.GetUsage{})
 		handleError(t, err)
@@ -426,6 +448,7 @@ func TestUsage(t *testing.T) {
 }
 
 func TestHistory(t *testing.T) {
+	requireLive(t)
 	history, err := api.Info.GetHistory(context.Background(), &sayari.GetHistory{Size: sayari.Int(10)})
 	if err != nil && shouldRetry(err) {
 		TestHistory(t)
